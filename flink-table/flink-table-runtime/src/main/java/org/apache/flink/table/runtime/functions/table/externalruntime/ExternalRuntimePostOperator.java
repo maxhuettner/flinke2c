@@ -359,11 +359,15 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     expectedRowId++;
                     return;
                 }
-                if (System.nanoTime() - waitStartNanos >= missingBatchNoProgressTimeoutNanos()) {
-                    throw new IOException(
-                            "Timed out waiting for external runtime batch with firstRowId="
-                                    + targetRowId
-                                    + "; still missing after failover/retry window.");
+                final long nowNanos = System.nanoTime();
+                if (nowNanos - waitStartNanos >= missingBatchNoProgressTimeoutNanos()) {
+                    // Never skip and never fail the job: PRE replays every un-acked batch, so the
+                    // block arrives once a runtime is reachable again.
+                    LOG.warn(
+                            "ExternalRuntimePostOperator still waiting for batch with firstRowId={} ({} connected runtime(s)).",
+                            targetRowId,
+                            connectedEndpointCount());
+                    waitStartNanos = nowNanos;
                 }
                 continue;
             }
@@ -450,135 +454,6 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         for (int endpointIndex = 0; endpointIndex < ackQueues.size(); endpointIndex++) {
             enqueueAck(endpointIndex, rowId);
         }
-    }
-
-    private void readNextDynamicBlockFromQueue(RowKind fallbackKind, long targetRowId, long timestamp)
-            throws IOException {
-        if (shouldSkipMissingRowImmediately(targetRowId)) {
-            if (tryEmitTargetFromBufferedOrReadyQueue(fallbackKind, targetRowId, timestamp)) {
-                clearMissingSkipState();
-                return;
-            }
-            markMissingRowSkipped(targetRowId);
-            return;
-        }
-        final long waitStartNanos = System.nanoTime();
-        if (tryEmitTargetFromBufferedOrReadyQueue(fallbackKind, targetRowId, timestamp)) {
-            clearMissingSkipState();
-            return;
-        }
-        // If newer blocks are already buffered and target rowId is still missing, waiting the full
-        // timeout would throttle all faster endpoints via head-of-line blocking.
-        if (!dynamicBlockBuffer.isEmpty() && hasDisconnectedEndpoint()) {
-            LOG.warn(
-                    "ExternalRuntimePostOperator skipping missing rowId {} immediately because newer buffered rows already exist.",
-                    targetRowId);
-            markMissingRowSkipped(targetRowId);
-            return;
-        }
-
-        while (true) {
-            final IOException failure =
-                    asyncReadFailure == null ? null : asyncReadFailure.getAndSet(null);
-            if (failure != null) {
-                throw failure;
-            }
-            final ResponseBlock block;
-            try {
-                block = asyncResponseQueue.poll(10L, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while waiting for async response block.", e);
-            }
-            if (block == null) {
-                if (hasMissingRowTimedOut(waitStartNanos)) {
-                    LOG.warn(
-                            "ExternalRuntimePostOperator skipping missing rowId {} after {} ms timeout.",
-                            targetRowId,
-                            DYNAMIC_MISSING_ROW_TIMEOUT_MS);
-                    markMissingRowSkipped(targetRowId);
-                    return;
-                }
-                continue;
-            }
-            if (block.rowId == targetRowId) {
-                emitBufferedBlock(block, fallbackKind, timestamp);
-                clearMissingSkipState();
-                return;
-            }
-            bufferBlock(block, targetRowId);
-            // As soon as we observe a newer rowId, skip the missing target immediately instead of
-            // waiting the timeout and slowing down healthy/faster runtimes.
-            if (block.rowId > targetRowId && hasDisconnectedEndpoint()) {
-                LOG.warn(
-                        "ExternalRuntimePostOperator skipping missing rowId {} immediately after observing newer rowId {}.",
-                        targetRowId,
-                        block.rowId);
-                markMissingRowSkipped(targetRowId);
-                return;
-            }
-            if (hasDisconnectedEndpoint() && hasMissingRowTimedOut(waitStartNanos)) {
-                LOG.warn(
-                        "ExternalRuntimePostOperator skipping missing rowId {} after {} ms timeout.",
-                        targetRowId,
-                        DYNAMIC_MISSING_ROW_TIMEOUT_MS);
-                markMissingRowSkipped(targetRowId);
-                return;
-            }
-        }
-    }
-
-    private boolean tryEmitTargetFromBufferedOrReadyQueue(
-            RowKind fallbackKind, long targetRowId, long timestamp) throws IOException {
-        if (!dynamicBlockBuffer.isEmpty()) {
-            final ResponseBlock buffered = dynamicBlockBuffer.remove(targetRowId);
-            if (buffered != null) {
-                emitBufferedBlock(buffered, fallbackKind, timestamp);
-                return true;
-            }
-        }
-        if (asyncResponseQueue == null) {
-            return false;
-        }
-        int drained = 0;
-        while (drained < 64) {
-            final ResponseBlock block = asyncResponseQueue.poll();
-            if (block == null) {
-                break;
-            }
-            if (block.rowId == targetRowId) {
-                emitBufferedBlock(block, fallbackKind, timestamp);
-                return true;
-            }
-            bufferBlock(block, targetRowId);
-            drained++;
-        }
-        return false;
-    }
-
-    private boolean shouldSkipMissingRowImmediately(long targetRowId) {
-        if (!hasDisconnectedEndpoint()) {
-            return false;
-        }
-        if (!consecutiveMissingSkipMode) {
-            return false;
-        }
-        return targetRowId == lastSkippedMissingRowId + 1L;
-    }
-
-    private void markMissingRowSkipped(long targetRowId) {
-        consecutiveMissingSkipMode = true;
-        lastSkippedMissingRowId = targetRowId;
-    }
-
-    private void clearMissingSkipState() {
-        consecutiveMissingSkipMode = false;
-        lastSkippedMissingRowId = -1L;
-    }
-
-    private boolean hasMissingRowTimedOut(long waitStartNanos) {
-        final long elapsedNanos = System.nanoTime() - waitStartNanos;
-        return elapsedNanos >= DYNAMIC_MISSING_ROW_TIMEOUT_MS * 1_000_000L;
     }
 
     private boolean hasDisconnectedEndpoint() {

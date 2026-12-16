@@ -16,6 +16,8 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 
+import javax.annotation.Nullable;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -48,6 +50,11 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     private static final long ASYNC_DRAIN_WAIT_SLEEP_NANOS = 1_000_000L;
     private static final long ASYNC_WRITE_TIMEOUT_MS = 1_000L;
     private static final long ASYNC_WRITE_TIMEOUT_NANOS = ASYNC_WRITE_TIMEOUT_MS * 1_000_000L;
+    /**
+     * Write timeout before the runtime confirmed the session (first ACK on the socket): the runtime
+     * accepts PRE but reads it only once POST has connected too, so a stalled write is not a failure.
+     */
+    private static final long ASYNC_WRITE_UNCONFIRMED_TIMEOUT_NANOS = 10_000L * 1_000_000L;
     private static final long ASYNC_WRITE_TIMEOUT_SWEEP_NANOS = 50_000_000L;
     private static final long ACK_RETRY_INTERVAL_NANOS = 100_000_000L;
     private static final long ACK_RETRY_SWEEP_SLEEP_NANOS = 10_000_000L;
@@ -562,15 +569,23 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     private void runAckReader(int endpointIndex) {
         while (ackReadersRunning) {
+            Socket ackSocket = null;
             try {
                 final EndpointState endpointState = endpointStates.get(endpointIndex);
-                final BufferedInputStream in = endpointState.in;
+                final BufferedInputStream in;
+                synchronized (endpointState) {
+                    in = endpointState.in;
+                    ackSocket = endpointState.socket;
+                }
                 if (in == null) {
                     tryReconnectEndpointForAutoWorker(endpointIndex);
                     TimeUnit.MILLISECONDS.sleep(2L);
                     continue;
                 }
                 final long rowId = readAckRowId(in);
+                if (!endpointState.sessionConfirmed && endpointState.socket == ackSocket) {
+                    endpointState.sessionConfirmed = true;
+                }
                 while (ackReadersRunning) {
                     if (ackedRowWatermarks.offer(rowId, 10L, TimeUnit.MILLISECONDS)) {
                         break;
@@ -585,9 +600,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                     return;
                 }
                 final EndpointState endpointState = endpointStates.get(endpointIndex);
-                removeActiveEndpoint(endpointIndex);
-                closeEndpoint(endpointState, true);
-                updatePrimarySocket();
+                if (closeEndpointIfCurrent(endpointState, ackSocket)) {
+                    removeActiveEndpoint(endpointIndex);
+                    updatePrimarySocket();
+                }
             }
         }
     }
@@ -932,9 +948,14 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             if (batch == null) {
                 continue;
             }
+            Socket sendSocket = null;
             try {
                 final EndpointState endpointState = endpointStates.get(endpointIndex);
-                final BufferedOutputStream out = endpointState.out;
+                final BufferedOutputStream out;
+                synchronized (endpointState) {
+                    out = endpointState.out;
+                    sendSocket = endpointState.socket;
+                }
                 if (out == null) {
                     throw new IOException(
                             "Runtime endpoint output stream not available: "
@@ -953,7 +974,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 }
             } catch (IOException ioe) {
                 if (asyncSendFailures != null) {
-                    while (!asyncSendFailures.offer(new SendFailure(batch, endpointIndex, ioe))) {
+                    while (!asyncSendFailures.offer(new SendFailure(batch, endpointIndex, ioe, sendSocket))) {
                         asyncSendFailures.poll();
                     }
                 }
@@ -973,7 +994,12 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 || (sharedAutoReplayQueue != null && !sharedAutoReplayQueue.isEmpty())
                 || (sharedAutoSendQueue != null && !sharedAutoSendQueue.isEmpty())) {
             final EndpointState endpointState = endpointStates.get(endpointIndex);
-            final BufferedOutputStream out = endpointState.out;
+            final BufferedOutputStream out;
+            final Socket sendSocket;
+            synchronized (endpointState) {
+                out = endpointState.out;
+                sendSocket = endpointState.socket;
+            }
             if (out == null) {
                 tryReconnectEndpointForAutoWorker(endpointIndex);
                 try {
@@ -1016,7 +1042,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 }
             } catch (IOException ioe) {
                 if (asyncSendFailures != null) {
-                    while (!asyncSendFailures.offer(new SendFailure(batch, endpointIndex, ioe))) {
+                    while (!asyncSendFailures.offer(new SendFailure(batch, endpointIndex, ioe, sendSocket))) {
                         asyncSendFailures.poll();
                     }
                 }
@@ -1041,19 +1067,34 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     }
 
     private void handleEndpointFailure(int failedEndpointIndex, IOException cause) throws IOException {
-        handleEndpointFailure(failedEndpointIndex, cause, null, 0);
+        handleEndpointFailure(failedEndpointIndex, cause, null, 0, null);
     }
 
     private void handleEndpointFailure(
             int failedEndpointIndex, IOException cause, byte[] extraPendingBytes, int extraPendingRows)
             throws IOException {
+        handleEndpointFailure(failedEndpointIndex, cause, extraPendingBytes, extraPendingRows, null);
+    }
+
+    /**
+     * @param failedSocket the socket the failure happened on; when the endpoint has reconnected since,
+     *     the failure is stale and the new connection stays open. {@code null} closes the current one.
+     */
+    private void handleEndpointFailure(
+            int failedEndpointIndex,
+            IOException cause,
+            byte[] extraPendingBytes,
+            int extraPendingRows,
+            @Nullable Socket failedSocket)
+            throws IOException {
         if (!tcpConfig.isAutoParallelismEnabled()) {
             throw cause;
         }
         final EndpointState failedState = endpointStates.get(failedEndpointIndex);
-        removeActiveEndpoint(failedEndpointIndex);
-        closeEndpoint(failedState, true);
-        updatePrimarySocket();
+        if (closeEndpointIfCurrent(failedState, failedSocket)) {
+            removeActiveEndpoint(failedEndpointIndex);
+            updatePrimarySocket();
+        }
         if (extraPendingBytes != null && extraPendingBytes.length > 0) {
             enqueueAutoReplayBatch(extraPendingBytes, Math.max(1, extraPendingRows), true);
         }
@@ -1093,7 +1134,8 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                     failure.failedEndpointIndex,
                     new IOException("Asynchronous send failed for runtime endpoint.", failure.cause),
                     failure.batch.payload,
-                    failure.batch.rowsInBatch);
+                    failure.batch.rowsInBatch,
+                    failure.socket);
         }
     }
 
@@ -1160,6 +1202,14 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     private boolean connectEndpoint(int endpointIndex) throws IOException {
         final EndpointState endpointState = endpointStates.get(endpointIndex);
+        // The send worker, the ACK reader and the task thread all reconnect: one dial at a time, or
+        // the runtime sees two PRE connections and drops the session.
+        synchronized (endpointState) {
+            return connectEndpointLocked(endpointState);
+        }
+    }
+
+    private boolean connectEndpointLocked(EndpointState endpointState) throws IOException {
         if (endpointState.out != null
                 && endpointState.socket != null
                 && (!tcpConfig.isAutoParallelismEnabled() || endpointState.in != null)) {
@@ -1187,9 +1237,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             writeLengthPrefixedJson(candidateOut, configJson);
             candidateOut.flush();
 
-            endpointState.socket = candidateSocket;
+            endpointState.sessionConfirmed = !tcpConfig.isAutoParallelismEnabled();
             endpointState.in = candidateIn;
             endpointState.out = candidateOut;
+            endpointState.socket = candidateSocket;
             endpointState.nextReconnectAtNanos = 0L;
             return true;
         } catch (IOException e) {
@@ -1217,7 +1268,26 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         }
     }
 
+    /** Closes the endpoint if {@code failedSocket} is still its connection (or is null). */
+    private boolean closeEndpointIfCurrent(EndpointState endpointState, @Nullable Socket failedSocket) {
+        synchronized (endpointState) {
+            if (failedSocket != null && endpointState.socket != failedSocket) {
+                closeQuietly(failedSocket);
+                return false;
+            }
+            closeEndpoint(endpointState, true);
+            return true;
+        }
+    }
+
     private void closeEndpoint(EndpointState endpointState, boolean failed) {
+        synchronized (endpointState) {
+            closeEndpointLocked(endpointState, failed);
+        }
+    }
+
+    private void closeEndpointLocked(EndpointState endpointState, boolean failed) {
+        endpointState.sessionConfirmed = false;
         closeQuietly(endpointState.in);
         closeQuietly(endpointState.out);
         closeQuietly(endpointState.socket);
@@ -1365,7 +1435,11 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                     if (writeStartedAtNanos <= 0L) {
                         continue;
                     }
-                    if (nowNanos - writeStartedAtNanos < ASYNC_WRITE_TIMEOUT_NANOS) {
+                    final long writeTimeoutNanos =
+                            endpointStates.get(endpointIndex).sessionConfirmed
+                                    ? ASYNC_WRITE_TIMEOUT_NANOS
+                                    : ASYNC_WRITE_UNCONFIRMED_TIMEOUT_NANOS;
+                    if (nowNanos - writeStartedAtNanos < writeTimeoutNanos) {
                         continue;
                     }
                     if (!endpointWriteStartedAtNanos.compareAndSet(
@@ -1377,10 +1451,11 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                         continue;
                     }
                     LOG.warn(
-                            "ExternalRuntimePreOperator send to endpoint {}:{} exceeded {} ms; closing socket to trigger failover/reconnect.",
+                            "ExternalRuntimePreOperator send to endpoint {}:{} exceeded {} ms (session confirmed: {}); closing socket to trigger failover/reconnect.",
                             endpointState.endpoint.getHost(),
                             endpointState.endpoint.getSendPort(),
-                            ASYNC_WRITE_TIMEOUT_MS);
+                            writeTimeoutNanos / 1_000_000L,
+                            endpointState.sessionConfirmed);
                     removeActiveEndpoint(endpointIndex);
                     closeEndpoint(endpointState, true);
                     updatePrimarySocket();
@@ -1509,9 +1584,11 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     private static final class EndpointState {
         private final ExternalRuntimeTcpConfig.ExternalRuntimeEndpoint endpoint;
         private final ByteArrayOutputStream batchBuffer;
-        private Socket socket;
-        private BufferedInputStream in;
-        private BufferedOutputStream out;
+        private volatile Socket socket;
+        private volatile BufferedInputStream in;
+        private volatile BufferedOutputStream out;
+        /** The runtime paired this socket into a session (an ACK arrived on it). */
+        private volatile boolean sessionConfirmed;
         private int batchCount;
         private long nextReconnectAtNanos;
         private long firstBufferedAtNanos;
@@ -1582,11 +1659,14 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         private final PendingSendBatch batch;
         private final int failedEndpointIndex;
         private final IOException cause;
+        @Nullable private final Socket socket;
 
-        private SendFailure(PendingSendBatch batch, int failedEndpointIndex, IOException cause) {
+        private SendFailure(
+                PendingSendBatch batch, int failedEndpointIndex, IOException cause, @Nullable Socket socket) {
             this.batch = batch;
             this.failedEndpointIndex = failedEndpointIndex;
             this.cause = cause;
+            this.socket = socket;
         }
     }
 
