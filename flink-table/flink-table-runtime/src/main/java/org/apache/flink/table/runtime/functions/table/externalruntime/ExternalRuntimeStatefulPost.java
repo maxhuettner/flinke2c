@@ -63,7 +63,9 @@ final class ExternalRuntimeStatefulPost {
                 {
                     final ExternalRuntimeStateProtocol.StateFrame f = ExternalRuntimeStateProtocol.decodeState(payload);
                     final GroupState gs = new GroupState(f.checkpointId, f.markerRowId, f.format, f.state);
-                    byCheckpoint.computeIfAbsent(f.checkpointId, k -> new ConcurrentHashMap<>()).put(f.keyGroup, gs);
+                    if (f.checkpointId >= 0) { // -1: a released key group (planned migration)
+                        byCheckpoint.computeIfAbsent(f.checkpointId, k -> new ConcurrentHashMap<>()).put(f.keyGroup, gs);
+                    }
                     latest.merge(f.keyGroup, gs, (old, neu) -> neu.markerRowId >= old.markerRowId ? neu : old);
                     break;
                 }
@@ -75,23 +77,75 @@ final class ExternalRuntimeStatefulPost {
                 break;
             case ExternalRuntimeStateProtocol.OP_STATE_REQUEST:
                 {
-                    final int kg = ExternalRuntimeStateProtocol.decodeStateRequest(payload);
-                    final GroupState gs = latest.get(kg);
-                    final byte[] frame =
-                            gs == null
-                                    ? ExternalRuntimeStateProtocol.restoreFrame(kg, -1L, "", null)
-                                    : ExternalRuntimeStateProtocol.restoreFrame(kg, gs.markerRowId, gs.format, gs.state);
-                    replier.reply(endpointIndex, frame);
-                    LOG.info(
-                            "Key group {} restored on runtime {} ({}).",
-                            kg,
-                            endpointIndex,
-                            gs == null ? "initial state" : "state after row " + gs.markerRowId + ", checkpoint " + gs.checkpointId);
+                    final long[] req = ExternalRuntimeStateProtocol.decodeStateRequest(payload);
+                    final int kg = (int) req[0];
+                    final long minMarker = req[1];
+                    if (hasStateAtLeast(kg, minMarker)) {
+                        restore(endpointIndex, kg, minMarker, replier);
+                    } else {
+                        // planned migration: the released state is on its way on another connection
+                        final Thread waiter =
+                                new Thread(
+                                        () -> awaitAndRestore(endpointIndex, kg, minMarker, replier),
+                                        "external-runtime-post-restore-" + kg);
+                        waiter.setDaemon(true);
+                        waiter.start();
+                    }
                     break;
                 }
             default:
                 LOG.warn("Runtime {} sent unexpected control op {} to POST; ignored.", endpointIndex, op);
         }
+    }
+
+    private boolean hasStateAtLeast(int kg, long minMarker) {
+        if (minMarker < 0) {
+            return true;
+        }
+        final GroupState gs = latest.get(kg);
+        return gs != null && gs.markerRowId >= minMarker;
+    }
+
+    private void awaitAndRestore(int endpointIndex, int kg, long minMarker, Replier replier) {
+        final long deadline = System.nanoTime() + stateTimeoutNanos;
+        while (!hasStateAtLeast(kg, minMarker) && System.nanoTime() < deadline) {
+            try {
+                TimeUnit.MILLISECONDS.sleep(1L);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+        if (!hasStateAtLeast(kg, minMarker)) {
+            LOG.warn(
+                    "Key group {}: no state after row {} within {} ms (released runtime failed?); restoring the newest"
+                            + " state, PRE replays the rows after it.",
+                    kg,
+                    minMarker,
+                    stateTimeoutNanos / 1_000_000L);
+        }
+        try {
+            restore(endpointIndex, kg, minMarker, replier);
+        } catch (IOException e) {
+            LOG.warn("Key group {}: RESTORE to runtime {} failed: {}", kg, endpointIndex, e.toString());
+        }
+    }
+
+    private void restore(int endpointIndex, int kg, long minMarker, Replier replier) throws IOException {
+        final GroupState gs = latest.get(kg);
+        final byte[] frame =
+                gs == null
+                        ? ExternalRuntimeStateProtocol.restoreFrame(kg, -1L, "", null)
+                        : ExternalRuntimeStateProtocol.restoreFrame(kg, gs.markerRowId, gs.format, gs.state);
+        replier.reply(endpointIndex, frame);
+        LOG.info(
+                "Key group {} restored on runtime {} ({}).",
+                kg,
+                endpointIndex,
+                gs == null
+                        ? "initial state"
+                        : "state after row " + gs.markerRowId
+                                + (gs.checkpointId >= 0 ? ", checkpoint " + gs.checkpointId : ", released")
+                                + (minMarker >= 0 ? ", migration" : ""));
     }
 
     /**

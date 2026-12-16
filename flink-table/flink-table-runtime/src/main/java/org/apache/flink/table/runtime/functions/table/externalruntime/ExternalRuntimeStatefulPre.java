@@ -27,6 +27,11 @@ import java.util.concurrent.TimeUnit;
  * once the checkpoint completes PRE trims the logs up to its marker. Without checkpointing the logs are trimmed by
  * POST's ACKs instead, and a new owner starts from the initial state.
  *
+ * <p>Planned migration (no replay): a runtime that connects takes key groups from the most loaded ones until the
+ * loads differ by at most one, and a runtime that announces {@code LEAVING} (SIGTERM) hands all its key groups to the
+ * others. The old owner gets {@code RELEASE(kg, m)} after the key group's last row, the new one {@code ADOPT(kg, m)};
+ * the key group's new rows wait in the log until the new owner's {@code RESUME}.
+ *
  * <p>Threads: the task thread calls every public method; one connector/sender thread and one reader thread per
  * endpoint report to it through an event queue. A connection carries an epoch: work for an older epoch is dropped.
  */
@@ -279,7 +284,12 @@ final class ExternalRuntimeStatefulPre {
             final Endpoint ep = endpoints.get(e.endpoint);
             switch (e.kind) {
                 case CONNECTED:
+                    ep.leaving = false;
                     assignUnassigned();
+                    rebalance();
+                    break;
+                case LEAVING:
+                    onLeaving(ep, e.epoch);
                     break;
                 case DISCONNECTED:
                     if (ep.batchEpoch == e.epoch) {
@@ -325,13 +335,126 @@ final class ExternalRuntimeStatefulPre {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Key group {} resumed on runtime {} after row {}.", kg, ep.describe(), marker);
         }
+        if (ep.leaving) {
+            final Endpoint target = leastLoaded(ep);
+            if (target != null) {
+                migrate(kg, target);
+            }
+        } else {
+            rebalance(); // a scale out that found only adopting key groups continues here
+        }
+    }
+
+    /** The runtime is shutting down: move all its key groups to the other live runtimes. */
+    private void onLeaving(Endpoint ep, long epoch) {
+        final Connection c = ep.connection;
+        if (c == null || c.epoch != epoch) {
+            return;
+        }
+        ep.leaving = true;
+        int moved = 0;
+        for (int kg = 0; kg < keyGroups; kg++) {
+            if (owner[kg] != ep.index || groupState[kg] != GroupState.ACTIVE) {
+                continue; // ADOPTING ones move once resumed
+            }
+            final Endpoint target = leastLoaded(ep);
+            if (target == null) {
+                LOG.warn("Runtime {} is leaving, but no other runtime is connected; its key groups stay.", ep.describe());
+                return;
+            }
+            migrate(kg, target);
+            moved++;
+        }
+        LOG.info("Runtime {} is leaving: moving {} key group(s) away.", ep.describe(), moved);
+    }
+
+    /** Scale out: moves active key groups from the most to the least loaded runtime while they differ by two or more. */
+    private void rebalance() {
+        int moved = 0;
+        while (true) {
+            final int[] load = loads();
+            Endpoint max = null;
+            Endpoint min = null;
+            for (Endpoint ep : endpoints) {
+                if (ep.connection == null || ep.leaving) {
+                    continue;
+                }
+                if (max == null || load[ep.index] > load[max.index]) {
+                    max = ep;
+                }
+                if (min == null || load[ep.index] < load[min.index]) {
+                    min = ep;
+                }
+            }
+            if (max == null || load[max.index] - load[min.index] < 2) {
+                break;
+            }
+            int candidate = -1;
+            for (int kg = 0; kg < keyGroups && candidate < 0; kg++) {
+                if (owner[kg] == max.index && groupState[kg] == GroupState.ACTIVE) {
+                    candidate = kg;
+                }
+            }
+            if (candidate < 0) {
+                break; // its key groups are still being adopted: the next connect or resume retries
+            }
+            migrate(candidate, min);
+            moved++;
+        }
+        if (moved > 0) {
+            LOG.info("Rebalanced {} key group(s) after a runtime connected.", moved);
+        }
+    }
+
+    /** Planned move of an active key group: RELEASE after its last sent row, ADOPT on the target. */
+    private void migrate(int kg, Endpoint target) {
+        final Connection tc = target.connection;
+        if (tc == null || groupState[kg] != GroupState.ACTIVE) {
+            return;
+        }
+        final Endpoint from = endpoints.get(owner[kg]);
+        flush(from); // the key group's rows before the RELEASE
+        final long marker = lastRowId;
+        enqueue(from, ownerEpoch[kg], ExternalRuntimeStateProtocol.releaseFrame(kg, marker));
+        owner[kg] = target.index;
+        ownerEpoch[kg] = tc.epoch;
+        groupState[kg] = GroupState.ADOPTING;
+        enqueue(target, tc.epoch, ExternalRuntimeStateProtocol.adoptFrame(kg, marker));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Key group {} moves from runtime {} to {} after row {}.", kg, from.describe(), target.describe(), marker);
+        }
+    }
+
+    private int[] loads() {
+        final int[] load = new int[endpoints.size()];
+        for (int kg = 0; kg < keyGroups; kg++) {
+            if (owner[kg] >= 0) {
+                load[owner[kg]]++;
+            }
+        }
+        return load;
+    }
+
+    /** The connected, not leaving runtime with the fewest key groups, other than {@code except}. */
+    private Endpoint leastLoaded(Endpoint except) {
+        final int[] load = loads();
+        Endpoint best = null;
+        for (Endpoint ep : endpoints) {
+            if (ep == except || ep.connection == null || ep.leaving) {
+                continue;
+            }
+            if (best == null || load[ep.index] < load[best.index]) {
+                best = ep;
+            }
+        }
+        return best;
     }
 
     /** Gives every unassigned key group to the connected endpoint with the fewest key groups. */
     private void assignUnassigned() {
         final List<Endpoint> live = new ArrayList<>();
         for (Endpoint ep : endpoints) {
-            if (ep.connection != null) {
+            if (ep.connection != null && !ep.leaving) {
                 live.add(ep);
             }
         }
@@ -362,7 +485,7 @@ final class ExternalRuntimeStatefulPre {
             owner[kg] = best.index;
             ownerEpoch[kg] = c.epoch;
             groupState[kg] = GroupState.ADOPTING;
-            enqueue(best, c.epoch, ExternalRuntimeStateProtocol.adoptFrame(kg));
+            enqueue(best, c.epoch, ExternalRuntimeStateProtocol.adoptFrame(kg, ExternalRuntimeStateProtocol.NO_MIN_MARKER));
         }
     }
 
@@ -407,7 +530,8 @@ final class ExternalRuntimeStatefulPre {
         CONNECTED,
         DISCONNECTED,
         RESUME,
-        ACK
+        ACK,
+        LEAVING
     }
 
     private static final class Event {
@@ -484,6 +608,8 @@ final class ExternalRuntimeStatefulPre {
         private Thread reader;
 
         // task thread only
+        /** Announced LEAVING on its current connection: gets no key groups (read by its threads for logging). */
+        volatile boolean leaving;
         final ByteBuf batch;
         int batchCount;
         long batchStartedAt;
@@ -573,7 +699,9 @@ final class ExternalRuntimeStatefulPre {
             queue.clear();
             nextDialAt = System.nanoTime() + reconnectBackoffNanos;
             events.add(new Event(EventKind.DISCONNECTED, index, c.epoch, -1, 0L));
-            if (running) {
+            if (running && leaving) {
+                LOG.info("Runtime {} left (epoch {}) after announcing LEAVING.", describe(), c.epoch);
+            } else if (running) {
                 LOG.warn(
                         "Runtime {} failed (epoch {}); moving its key groups: {}",
                         describe(),
@@ -655,6 +783,8 @@ final class ExternalRuntimeStatefulPre {
                             c.confirmed = true;
                             final long[] r = ExternalRuntimeStateProtocol.decodeResume(payload);
                             events.add(new Event(EventKind.RESUME, index, c.epoch, (int) r[0], r[1]));
+                        } else if (op == ExternalRuntimeStateProtocol.OP_LEAVING) {
+                            events.add(new Event(EventKind.LEAVING, index, c.epoch, -1, 0L));
                         } else {
                             LOG.warn("Runtime {} sent unexpected frame op {} to PRE; ignored.", describe(), op);
                         }

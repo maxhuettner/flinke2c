@@ -76,47 +76,11 @@ class ExternalRuntimeStatefulFailoverITCase {
                         "runtimes=127.0.0.1:" + portA + ",127.0.0.1:" + portB
                                 + ";parallelism=auto;stateKey=auction;keyGroups=" + KEY_GROUPS
                                 + ";failoverReconnectBackoffMs=200;stateTimeoutMs=20000");
-        final String handshake = preConfigJson();
-        final ExternalRuntimeStatefulPre pre =
-                new ExternalRuntimeStatefulPre(
-                        config.selectEndpoints(0, 1),
-                        config,
-                        64,
-                        true,
-                        new ExternalRuntimeStatefulPre.Dialer() {
-                            @Override
-                            public Socket dial(String host, int port) throws IOException {
-                                final Socket s = new Socket();
-                                s.connect(new InetSocketAddress(host, port), 2000);
-                                return s;
-                            }
-
-                            @Override
-                            public void handshake(BufferedOutputStream out) throws IOException {
-                                ExternalRuntimeOperator.writeLengthPrefixedJson(out, handshake);
-                            }
-                        });
+        final ExternalRuntimeStatefulPre pre = newPre(config, true);
         try {
             pre.open(0L);
             for (long rowId = 0; rowId < ROWS; rowId++) {
-                final long auction = (rowId * 7919L) % AUCTIONS;
-                final ByteArrayOutputStream key = new ByteArrayOutputStream();
-                ExternalRuntimeStateProtocol.appendKeyBytes(
-                        key,
-                        org.apache.flink.table.data.GenericRowData.of(auction),
-                        0,
-                        new org.apache.flink.table.types.logical.BigIntType());
-                final int kg = ExternalRuntimeStateProtocol.keyGroup(key.toByteArray(), key.size(), KEY_GROUPS);
-                final byte[] frame =
-                        ByteBuffer.allocate(4 + 4 + 8 + 4 + 1 + 8)
-                                .putInt(4 + 8 + 4 + 1 + 8)
-                                .putInt(0)
-                                .putLong(rowId)
-                                .putInt(kg)
-                                .put((byte) 0)
-                                .putLong(auction)
-                                .array();
-                pre.appendRow(frame, frame.length, rowId, kg);
+                appendRow(pre, rowId);
                 if (rowId % 64 == 0) {
                     pre.tick();
                     Thread.sleep(1);
@@ -144,10 +108,74 @@ class ExternalRuntimeStatefulFailoverITCase {
             b.destroyForcibly();
         }
 
-        assertThat(errors).isEmpty();
-        // every key group started from its initial state; B's moved to A with the checkpoint's state
+        assertExactCounts();
+        // every key group started from its initial state; B's moved to A with the checkpoint's state, and after B's
+        // restart the rebalance moved key groups back to it (released states)
         assertThat(initialRestores.get()).isEqualTo(KEY_GROUPS);
-        assertThat(checkpointRestores.get()).isBetween(1, KEY_GROUPS - 1);
+        assertThat(checkpointRestores.get()).isGreaterThan(KEY_GROUPS / 2);
+    }
+
+    /**
+     * Planned migration: runtime A runs alone, B joins (A hands it half of the key groups), then A gets SIGTERM
+     * (LEAVING: all key groups move to B) and exits by itself. No checkpoint: every restored state is a released one.
+     */
+    @Test
+    void testKeyedStateMovesOnScaleOutAndScaleIn() throws Exception {
+        final int portA = freePort();
+        final int portB = freePort();
+        final Process a = startRuntime(portA);
+        Process b = null;
+        final ExternalRuntimeStatefulPost post = new ExternalRuntimeStatefulPost(KEY_GROUPS, 20_000);
+        final FakePost[] posts = {new FakePost(0, portA, post), new FakePost(1, portB, post)};
+        for (FakePost p : posts) {
+            p.start();
+        }
+        final ExternalRuntimeTcpConfig config =
+                ExternalRuntimeTcpConfig.from(
+                        "runtimes=127.0.0.1:" + portA + ",127.0.0.1:" + portB
+                                + ";parallelism=auto;stateKey=auction;keyGroups=" + KEY_GROUPS
+                                + ";failoverReconnectBackoffMs=200;stateTimeoutMs=20000");
+        final ExternalRuntimeStatefulPre pre = newPre(config, false);
+        boolean aExitedByItself;
+        try {
+            pre.open(0L);
+            for (long rowId = 0; rowId < ROWS; rowId++) {
+                appendRow(pre, rowId);
+                if (rowId % 8 == 0) {
+                    pre.tick();
+                    Thread.sleep(1);
+                }
+                if (rowId == 4_000) {
+                    b = startRuntime(portB);
+                }
+                if (rowId == 12_000) {
+                    a.destroy(); // SIGTERM
+                }
+            }
+            pre.finish();
+            aExitedByItself = a.waitFor(6, TimeUnit.SECONDS);
+        } finally {
+            running = false;
+            pre.close();
+            for (FakePost p : posts) {
+                p.close();
+            }
+            a.destroyForcibly();
+            if (b != null) {
+                b.destroyForcibly();
+            }
+        }
+
+        assertExactCounts();
+        assertThat(initialRestores.get()).as("initial adoptions").isEqualTo(KEY_GROUPS);
+        // half moved to B at the scale out, the rest when A left
+        assertThat(checkpointRestores.get()).as("released states restored").isEqualTo(KEY_GROUPS);
+        assertThat(aExitedByItself).as("A exits once its key groups moved away").isTrue();
+        assertThat(java.nio.file.Files.readString(runtimeLog(portA))).contains("all key groups moved away");
+    }
+
+    private void assertExactCounts() {
+        assertThat(errors).isEmpty();
         assertThat(results).hasSize(ROWS);
         final Map<Long, Long> expected = new HashMap<>();
         for (long rowId = 0; rowId < ROWS; rowId++) {
@@ -157,6 +185,53 @@ class ExternalRuntimeStatefulFailoverITCase {
             final long count = expected.merge(auction, 1L, Long::sum);
             assertThat(r[1]).as("count of row %d (auction %d)", rowId, auction).isEqualTo(count);
         }
+    }
+
+    private static ExternalRuntimeStatefulPre newPre(ExternalRuntimeTcpConfig config, boolean checkpointing) {
+        final String handshake = preConfigJson();
+        return new ExternalRuntimeStatefulPre(
+                config.selectEndpoints(0, 1),
+                config,
+                64,
+                checkpointing,
+                new ExternalRuntimeStatefulPre.Dialer() {
+                    @Override
+                    public Socket dial(String host, int port) throws IOException {
+                        final Socket s = new Socket();
+                        s.connect(new InetSocketAddress(host, port), 2000);
+                        return s;
+                    }
+
+                    @Override
+                    public void handshake(BufferedOutputStream out) throws IOException {
+                        ExternalRuntimeOperator.writeLengthPrefixedJson(out, handshake);
+                    }
+                });
+    }
+
+    private static void appendRow(ExternalRuntimeStatefulPre pre, long rowId) {
+        final long auction = (rowId * 7919L) % AUCTIONS;
+        final ByteArrayOutputStream key = new ByteArrayOutputStream();
+        ExternalRuntimeStateProtocol.appendKeyBytes(
+                key,
+                org.apache.flink.table.data.GenericRowData.of(auction),
+                0,
+                new org.apache.flink.table.types.logical.BigIntType());
+        final int kg = ExternalRuntimeStateProtocol.keyGroup(key.toByteArray(), key.size(), KEY_GROUPS);
+        final byte[] frame =
+                ByteBuffer.allocate(4 + 4 + 8 + 4 + 1 + 8)
+                        .putInt(4 + 8 + 4 + 1 + 8)
+                        .putInt(0)
+                        .putLong(rowId)
+                        .putInt(kg)
+                        .put((byte) 0)
+                        .putLong(auction)
+                        .array();
+        pre.appendRow(frame, frame.length, rowId, kg);
+    }
+
+    private static java.nio.file.Path runtimeLog(int port) {
+        return new File(System.getProperty("java.io.tmpdir"), "rt-" + port + ".log").toPath();
     }
 
     private static String preConfigJson() {

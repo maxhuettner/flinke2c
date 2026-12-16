@@ -21,11 +21,18 @@ import java.nio.charset.StandardCharsets;
  * -2 SNAPSHOT       PRE -> runtime          i64 checkpointId, i64 markerRowId
  * -3 STATE          runtime -> POST         i64 checkpointId, i64 markerRowId, i32 keyGroup, str format, bytes state
  * -4 SNAPSHOT_DONE  runtime -> POST         i64 checkpointId, i64 markerRowId, i32 n, n x i32 keyGroup
- * -5 ADOPT          PRE -> runtime          i32 keyGroup
- * -6 STATE_REQUEST  runtime -> POST         i32 keyGroup
+ * -5 ADOPT          PRE -> runtime          i32 keyGroup, i64 minMarkerRowId (-1: any state)
+ * -6 STATE_REQUEST  runtime -> POST         i32 keyGroup [, i64 minMarkerRowId]
  * -7 RESTORE        POST -> runtime         i32 keyGroup, i64 markerRowId, str format, bytes state (-1: initial)
  * -8 RESUME         runtime -> PRE          i32 keyGroup, i64 markerRowId
+ * -9 RELEASE        PRE -> runtime          i32 keyGroup, i64 markerRowId
+ * -10 LEAVING       runtime -> PRE          (none)
  * </pre>
+ *
+ * <p>Planned migration of a key group from runtime A to B (scale out, or A leaving on SIGTERM): {@code RELEASE(kg,
+ * m)} to A, which sends the key group's state as {@code STATE} with checkpoint id -1 and marker m to POST and drops
+ * it; {@code ADOPT(kg, m)} to B, whose {@code STATE_REQUEST} POST answers once it has a state with marker >= m (after
+ * the state timeout with the newest it has, and PRE replays more rows).
  *
  * <p>Keyed rows carry their key group as i32 after {@code __rowId}. The key group of a row is
  * {@code floorMod(murmur3_32(keyBytes, seed 0), keyGroups)}, with {@code keyBytes} the concatenation, per key field,
@@ -43,6 +50,9 @@ final class ExternalRuntimeStateProtocol {
     static final int OP_STATE_REQUEST = -6;
     static final int OP_RESTORE = -7;
     static final int OP_RESUME = -8;
+    static final int OP_RELEASE = -9;
+    static final int OP_LEAVING = -10;
+    static final long NO_MIN_MARKER = -1L;
 
     /** Offset of {@code __rowId} in a row frame including its length prefix. */
     static final int FRAME_ROW_ID_OFFSET = 8;
@@ -60,11 +70,21 @@ final class ExternalRuntimeStateProtocol {
         return f;
     }
 
-    static byte[] adoptFrame(int keyGroup) {
-        final byte[] f = new byte[4 + 8];
-        int p = putInt(f, 0, 8);
+    static byte[] adoptFrame(int keyGroup, long minMarkerRowId) {
+        final byte[] f = new byte[4 + 16];
+        int p = putInt(f, 0, 16);
         p = putInt(f, p, OP_ADOPT);
-        putInt(f, p, keyGroup);
+        p = putInt(f, p, keyGroup);
+        putLong(f, p, minMarkerRowId);
+        return f;
+    }
+
+    static byte[] releaseFrame(int keyGroup, long markerRowId) {
+        final byte[] f = new byte[4 + 16];
+        int p = putInt(f, 0, 16);
+        p = putInt(f, p, OP_RELEASE);
+        p = putInt(f, p, keyGroup);
+        putLong(f, p, markerRowId);
         return f;
     }
 
@@ -132,10 +152,10 @@ final class ExternalRuntimeStateProtocol {
         return new StateFrame(checkpointId, marker, keyGroup, format, state);
     }
 
-    /** {@code STATE_REQUEST}: the key group. */
-    static int decodeStateRequest(byte[] payload) throws IOException {
+    /** {@code STATE_REQUEST}: {keyGroup, minMarkerRowId}. */
+    static long[] decodeStateRequest(byte[] payload) throws IOException {
         expectOp(payload, OP_STATE_REQUEST, 8);
-        return getInt(payload, 4);
+        return new long[] {getInt(payload, 4), payload.length >= 16 ? getLong(payload, 8) : NO_MIN_MARKER};
     }
 
     /** {@code RESUME}: {keyGroup, markerRowId}. */
