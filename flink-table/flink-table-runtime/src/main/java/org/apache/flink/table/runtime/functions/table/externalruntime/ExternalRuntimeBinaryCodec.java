@@ -153,6 +153,55 @@ public final class ExternalRuntimeBinaryCodec {
         out.write(outBuf.buf(), 0, payloadLen);
     }
 
+    /**
+     * Encodes one frame, length prefix included, into this codec's scratch buffer; with {@code keyGroup >= 0} the
+     * i32 key group follows {@code __rowId} (stateful keyed protocol). The frame is valid until the next encode.
+     *
+     * @return the frame length including the four-byte prefix; the bytes are {@link #scratchFrame()}[0, len)
+     */
+    int encodeFrameToScratch(RowData row, int[] payloadFieldIndices, long rowId, int keyGroup) throws IOException {
+        if (writeWireTypes == null) {
+            throw new IOException("ExternalRuntimeBinaryCodec not configured for writing");
+        }
+        final int nFields = writeWireTypes.length;
+        final int nullBytes = (nFields + 7) >>> 3;
+        outBuf.reset();
+        outBuf.putIntBE(0); // length, patched below
+        outBuf.putIntBE(rowKindToOp(row.getRowKind()));
+        if (includeRowId) {
+            outBuf.putLongBE(rowId);
+        }
+        if (keyGroup >= 0) {
+            outBuf.putIntBE(keyGroup);
+        }
+        final int nullBitmapPos = outBuf.position();
+        outBuf.ensureCapacity(nullBytes);
+        for (int i = 0; i < nullBytes; i++) {
+            outBuf.putByte((byte) 0);
+        }
+        for (int i = 0; i < nFields; i++) {
+            final int sourceIndex = payloadFieldIndices[i];
+            if (row.isNullAt(sourceIndex)) {
+                setNullBit(outBuf.buf(), nullBitmapPos, i);
+            } else {
+                writeValue(i, row, sourceIndex);
+            }
+        }
+        final int frameLen = outBuf.position();
+        final int payloadLen = frameLen - Integer.BYTES;
+        final byte[] b = outBuf.buf();
+        b[0] = (byte) (payloadLen >>> 24);
+        b[1] = (byte) (payloadLen >>> 16);
+        b[2] = (byte) (payloadLen >>> 8);
+        b[3] = (byte) payloadLen;
+        return frameLen;
+    }
+
+    /** The scratch buffer {@link #encodeFrameToScratch} encodes into. */
+    byte[] scratchFrame() {
+        return outBuf.buf();
+    }
+
     /** Encodes one frame without constructing a temporary ByteArrayOutputStream. */
     public byte[] encodeFramedRow(RowData row, int[] payloadFieldIndices, long rowId) throws IOException {
         if (writeWireTypes == null) {

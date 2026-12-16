@@ -431,6 +431,13 @@ abstract class ExternalRuntimeOperator extends TableStreamOperator<RowData>
             root.put("functionResults", functionResults);
         }
 
+        if (role() == Role.PRE && tcpConfig.isStateful()) {
+            root.put("stateMode", tcpConfig.getStateMode().wireName());
+            if (tcpConfig.getStateMode() == ExternalRuntimeTcpConfig.StateMode.KEYED) {
+                root.put("keyGroups", tcpConfig.getKeyGroups());
+            }
+        }
+
         root.put("preFields", buildPreFields());
         root.put("postFields", buildPostFields());
         root.put("postHeaderFields", buildPostHeaderFields());

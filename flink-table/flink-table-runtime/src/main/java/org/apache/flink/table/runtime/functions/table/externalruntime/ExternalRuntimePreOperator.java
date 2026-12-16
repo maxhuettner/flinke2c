@@ -5,6 +5,8 @@ import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.common.typeinfo.TypeHint;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.state.StateInitializationContext;
 import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.streaming.api.operators.BoundedOneInput;
@@ -113,6 +115,15 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     private transient boolean lingerTimerPending;
     private transient StreamRecord<RowData> heldEmitRecord;
 
+    // Stateful functions (state=global|keyed): see ExternalRuntimeStatefulPre
+    private static final long STATEFUL_TICK_MS = 10L;
+    private static final int STATEFUL_TICK_EVERY_ROWS = 256;
+    private transient ExternalRuntimeStatefulPre statefulPre;
+    private transient int[] stateKeyIndices;
+    private transient LogicalType[] stateKeyTypes;
+    private transient ByteArrayOutputStream stateKeyBytes;
+    private transient int statefulTickCountdown;
+
     public ExternalRuntimePreOperator(String conf, RowType rowType) {
         super(conf, rowType, null);
     }
@@ -196,6 +207,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     protected void openInternal() throws Exception {
         final int subtaskIndex = getRuntimeContext().getTaskInfo().getIndexOfThisSubtask();
         final int totalSubtasks = getRuntimeContext().getTaskInfo().getNumberOfParallelSubtasks();
+        if (tcpConfig.isStateful()) {
+            openStateful(subtaskIndex, totalSubtasks);
+            return;
+        }
         this.endpoints = tcpConfig.selectEndpoints(subtaskIndex, totalSubtasks);
         this.endpointStates = new ArrayList<>(endpoints.size());
         this.activeEndpointIndices = new ArrayList<>(endpoints.size());
@@ -334,6 +349,127 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 pendingBatches == null ? 0 : pendingBatches.size());
     }
 
+    private void openStateful(int subtaskIndex, int totalSubtasks) throws IOException {
+        if (!tcpConfig.isAutoParallelismEnabled()) {
+            throw new IllegalArgumentException(
+                    "Stateful external functions (state=" + tcpConfig.getStateMode().wireName()
+                            + ") need parallelism=auto.");
+        }
+        final Configuration jobConfig = getContainingTask().getJobConfiguration();
+        if (CheckpointingOptions.isUnalignedCheckpointEnabled(jobConfig)) {
+            throw new IllegalArgumentException(
+                    "Stateful external functions need aligned checkpoints: an unaligned barrier would overtake the"
+                            + " rows whose state the snapshot covers.");
+        }
+        final boolean checkpointing = CheckpointingOptions.isCheckpointingEnabled(jobConfig);
+        if (!checkpointing) {
+            LOG.warn(
+                    "Stateful external function without checkpointing: a runtime failure restarts the moved key"
+                            + " groups from their initial state.");
+        }
+        final List<String> keyNames = tcpConfig.getStateKeyFieldNames();
+        this.stateKeyIndices = new int[keyNames.size()];
+        this.stateKeyTypes = new LogicalType[keyNames.size()];
+        final List<String> inputNames = inputRowType.getFieldNames();
+        for (int i = 0; i < keyNames.size(); i++) {
+            final int idx = inputNames.indexOf(keyNames.get(i));
+            if (idx < 0) {
+                throw new IllegalArgumentException(
+                        "External runtime stateKey field '" + keyNames.get(i) + "' is not an input field " + inputNames);
+            }
+            final LogicalType type = inputRowType.getTypeAt(idx);
+            if (!ExternalRuntimeStateProtocol.isSupportedKeyType(type)) {
+                throw new IllegalArgumentException(
+                        "External runtime stateKey field '" + keyNames.get(i) + "' has unsupported type " + type);
+            }
+            stateKeyIndices[i] = idx;
+            stateKeyTypes[i] = type;
+        }
+        this.stateKeyBytes = new ByteArrayOutputStream(64);
+        this.statefulTickCountdown = STATEFUL_TICK_EVERY_ROWS;
+        this.holdPlaceholders = false;
+        this.configJson = buildConfigJson();
+        this.batchSize = Math.max(1, tcpConfig.getBatchSize());
+        this.codec = new ExternalRuntimeBinaryCodec(
+                true,
+                payloadWireTypes,
+                payloadWriteTypes.toArray(new LogicalType[0]),
+                payloadSourceRoots,
+                payloadSourcePrecision,
+                payloadSourceScale,
+                payloadTimestampPrecision,
+                null,
+                null,
+                null,
+                false);
+        final String handshake = configJson;
+        final int connectTimeoutMs = tcpConfig.getConnectTimeoutMs();
+        this.statefulPre =
+                new ExternalRuntimeStatefulPre(
+                        tcpConfig.selectEndpoints(subtaskIndex, totalSubtasks),
+                        tcpConfig,
+                        batchSize,
+                        checkpointing,
+                        new ExternalRuntimeStatefulPre.Dialer() {
+                            @Override
+                            public Socket dial(String host, int port) throws IOException {
+                                return connectSocket(host, port, connectTimeoutMs);
+                            }
+
+                            @Override
+                            public void handshake(BufferedOutputStream out) throws IOException {
+                                writeLengthPrefixedJson(out, handshake);
+                            }
+                        });
+        statefulPre.open(nextRowId);
+        scheduleStatefulTick();
+    }
+
+    private void scheduleStatefulTick() {
+        getProcessingTimeService()
+                .registerTimer(
+                        getProcessingTimeService().getCurrentProcessingTime() + STATEFUL_TICK_MS,
+                        time -> {
+                            if (statefulPre != null) {
+                                statefulPre.tick();
+                                scheduleStatefulTick();
+                            }
+                        });
+    }
+
+    private int keyGroupOf(RowData row) {
+        if (stateKeyIndices.length == 0) {
+            return 0;
+        }
+        stateKeyBytes.reset();
+        for (int i = 0; i < stateKeyIndices.length; i++) {
+            ExternalRuntimeStateProtocol.appendKeyBytes(stateKeyBytes, row, stateKeyIndices[i], stateKeyTypes[i]);
+        }
+        final byte[] bytes = stateKeyBytes.toByteArray();
+        return ExternalRuntimeStateProtocol.keyGroup(bytes, bytes.length, tcpConfig.getKeyGroups());
+    }
+
+    private void appendStatefulRow(RowData row) throws IOException {
+        final int keyGroup = keyGroupOf(row);
+        final long rowId = nextRowId++;
+        final int len =
+                codec.encodeFrameToScratch(
+                        row, payloadFieldIndicesArray, rowId, stateKeyIndices.length == 0 ? -1 : keyGroup);
+        statefulPre.appendRow(codec.scratchFrame(), len, rowId, keyGroup);
+        if (--statefulTickCountdown <= 0) {
+            statefulTickCountdown = STATEFUL_TICK_EVERY_ROWS;
+            statefulPre.tick();
+        }
+    }
+
+    @Override
+    public void notifyCheckpointComplete(long checkpointId) throws Exception {
+        super.notifyCheckpointComplete(checkpointId);
+        if (statefulPre != null) {
+            statefulPre.checkpointComplete(checkpointId);
+        }
+    }
+
     @Override
     protected void processElementInternal(StreamRecord<RowData> element) throws Exception {
         if (!holdPlaceholders) {
@@ -443,6 +579,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     @Override
     public void prepareSnapshotPreBarrier(long checkpointId) throws Exception {
         super.prepareSnapshotPreBarrier(checkpointId);
+        if (statefulPre != null) {
+            statefulPre.snapshot(checkpointId);
+            return;
+        }
         // Everything received before the barrier must be sent and its placeholder emitted before
         // the barrier is forwarded, otherwise the placeholder would land in the next epoch.
         if (holdPlaceholders && endpointStates != null) {
@@ -452,6 +592,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     @Override
     protected RowData processRow(RowData inRow) throws Exception {
+        if (statefulPre != null) {
+            appendStatefulRow(inRow);
+            return createPlaceholderRow(inRow.getRowKind());
+        }
         if (tcpConfig.isAutoParallelismEnabled()) {
             if (--ackDrainCountdown <= 0) {
                 drainAckedRowWatermarks();
@@ -466,6 +610,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     @Override
     public void endInput() throws Exception {
+        if (statefulPre != null) {
+            statefulPre.finish();
+            return;
+        }
         final IOException error = tryFlushRemaining();
         if (holdPlaceholders && error == null && heldKinds != null) {
             emitHeldPlaceholders(heldSize);
@@ -1493,6 +1641,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     protected void closeInternal() throws Exception {
         IOException error = null;
 
+        if (statefulPre != null) {
+            statefulPre.close();
+            statefulPre = null;
+        }
         stopPendingBatchResender();
         stopWriteTimeoutWatcher();
 

@@ -101,6 +101,9 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
     private transient LogicalType[] resultTargetTypes;
     private transient Thread ackBroadcastThread;
     private transient volatile boolean ackBroadcastRunning;
+    // Stateful functions: see ExternalRuntimeStatefulPost
+    private transient ExternalRuntimeStatefulPost statefulPost;
+    private transient ListState<ExternalStateEntry> externalState;
 
     private static final int ACK_FRAME_LEN = 12;
     private static final int ACK_OP = -1;
@@ -134,6 +137,32 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         this.bufferedResults = new ConcurrentHashMap<>();
         this.expectedRowId = 0L;
 
+        externalState =
+                context.getOperatorStateStore()
+                        .getUnionListState(
+                                new ListStateDescriptor<>(
+                                        "external-runtime-post-function-state",
+                                        TypeInformation.of(new TypeHint<ExternalStateEntry>() {})));
+        if (tcpConfig == null) {
+            tcpConfig = ExternalRuntimeTcpConfig.from(conf);
+        }
+        if (tcpConfig.isStateful()) {
+            statefulPost = new ExternalRuntimeStatefulPost(tcpConfig.getKeyGroups(), tcpConfig.getStateTimeoutMs());
+            if (context.isRestored()) {
+                final int subtask = getRuntimeContext().getTaskInfo().getIndexOfThisSubtask();
+                int restored = 0;
+                for (ExternalStateEntry e : externalState.get()) {
+                    if (e != null && e.subtask == subtask) {
+                        statefulPost.restore(
+                                e.keyGroup,
+                                new ExternalRuntimeStatefulPost.GroupState(e.checkpointId, e.markerRowId, e.format, e.state));
+                        restored++;
+                    }
+                }
+                LOG.info("ExternalRuntimePostOperator restored the external state of {} key group(s).", restored);
+            }
+        }
+
         if (context.isRestored()) {
             for (Long restoredExpectedRowId : expectedRowIdState.get()) {
                 if (restoredExpectedRowId != null) {
@@ -161,6 +190,17 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         }
         drainAsyncQueueIntoBufferedResults();
         flushPendingAcks(true);
+
+        if (statefulPost != null) {
+            final int subtask = getRuntimeContext().getTaskInfo().getIndexOfThisSubtask();
+            final List<ExternalStateEntry> entries = new ArrayList<>(tcpConfig.getKeyGroups());
+            for (java.util.Map.Entry<Integer, ExternalRuntimeStatefulPost.GroupState> e
+                    : statefulPost.takeCheckpoint(context.getCheckpointId()).entrySet()) {
+                final ExternalRuntimeStatefulPost.GroupState gs = e.getValue();
+                entries.add(new ExternalStateEntry(subtask, e.getKey(), gs.checkpointId, gs.markerRowId, gs.format, gs.state));
+            }
+            externalState.update(entries);
+        }
 
         final List<BufferedResultState> bufferedSnapshot = new ArrayList<>(bufferedResults.size());
         for (ResponseBlock responseBlock : bufferedResults.values()) {
@@ -539,6 +579,10 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                 }
                 final byte[] payload = new byte[batchLen];
                 readFully(in, payload, 0, batchLen);
+                if (statefulPost != null && batchLen >= 4 && payload[0] < 0) {
+                    statefulPost.onControlFrame(endpointIndex, payload, this::writeControlFrame);
+                    continue;
+                }
                 final long blockRowId = parseBlockRowId(payload);
                 while (responseReadersRunning) {
                     if (asyncResponseQueue.offer(
@@ -621,8 +665,10 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     pendingAckBytes = ackBuffer.toByteArray();
                     pendingAckRowId = latestAckRowId;
                 }
-                out.write(pendingAckBytes);
-                out.flush();
+                synchronized (out) {
+                    out.write(pendingAckBytes);
+                    out.flush();
+                }
                 pendingAckBytes = null;
                 pendingAckRowId = -1L;
             } catch (InterruptedException e) {
@@ -646,6 +692,19 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     }
                 }
             }
+        }
+    }
+
+    /** Writes a control frame (RESTORE) to a runtime; shares the connection with the ACK writer. */
+    private void writeControlFrame(int endpointIndex, byte[] frame) throws IOException {
+        final BufferedOutputStream out =
+                outs == null || endpointIndex >= outs.size() ? null : outs.get(endpointIndex);
+        if (out == null) {
+            throw new IOException("runtime endpoint " + endpointIndex + " is not connected");
+        }
+        synchronized (out) {
+            out.write(frame);
+            out.flush();
         }
     }
 
@@ -1465,6 +1524,28 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
             this.rowId = rowId;
             this.payload = payload;
             this.endpointIndex = endpointIndex;
+        }
+    }
+
+    /** The external function's state of one key group in POST's checkpoint. */
+    public static final class ExternalStateEntry {
+        public int subtask;
+        public int keyGroup;
+        public long checkpointId;
+        public long markerRowId;
+        public String format;
+        public byte[] state;
+
+        public ExternalStateEntry() {}
+
+        private ExternalStateEntry(
+                int subtask, int keyGroup, long checkpointId, long markerRowId, String format, byte[] state) {
+            this.subtask = subtask;
+            this.keyGroup = keyGroup;
+            this.checkpointId = checkpointId;
+            this.markerRowId = markerRowId;
+            this.format = format;
+            this.state = state;
         }
     }
 

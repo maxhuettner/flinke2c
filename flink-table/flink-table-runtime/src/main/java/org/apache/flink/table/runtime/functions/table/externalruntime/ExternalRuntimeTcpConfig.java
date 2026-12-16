@@ -18,6 +18,24 @@ final class ExternalRuntimeTcpConfig {
     private static final int DEFAULT_ACK_EVERY_ROWS = 256;
     private static final int DEFAULT_ACK_FLUSH_TIMEOUT_MS = 5;
     private static final boolean DEFAULT_POST_ROLE_ONLY = true;
+    static final int DEFAULT_KEY_GROUPS = 128;
+    private static final int DEFAULT_STATE_TIMEOUT_MS = 60_000;
+
+    /** How the external function keeps state (see {@link ExternalRuntimeStateProtocol}). */
+    enum StateMode {
+        NONE,
+        GLOBAL,
+        KEYED;
+
+        String wireName() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    private StateMode stateMode = StateMode.NONE;
+    private List<String> stateKeyFieldNames = new ArrayList<>();
+    private int keyGroups = DEFAULT_KEY_GROUPS;
+    private int stateTimeoutMs = DEFAULT_STATE_TIMEOUT_MS;
 
     private final List<ExternalRuntimeEndpoint> runtimes;
     private final int runtimeParallelism;
@@ -162,7 +180,7 @@ final class ExternalRuntimeTcpConfig {
                         parallelismSpec.autoParallelism);
         final int batchSize = parseInt(firstNonNull(map, "batchsize", "batchSize"), DEFAULT_BATCH_SIZE);
 
-        return new ExternalRuntimeTcpConfig(
+        final ExternalRuntimeTcpConfig config = new ExternalRuntimeTcpConfig(
                 bufferSize,
                 connectTimeoutMs,
                 readTimeoutMs,
@@ -187,6 +205,57 @@ final class ExternalRuntimeTcpConfig {
                 parallelismSpec.parallelism,
                 autoParallelismEnabled,
                 batchSize);
+        config.applyStateOptions(map);
+        return config;
+    }
+
+    private void applyStateOptions(Map<String, String> map) {
+        final List<String> keyNames = parseStringList(firstNonNull(map, "statekey", "statekeys"));
+        final String mode = firstNonNull(map, "state", "statemode");
+        if (mode == null) {
+            stateMode = keyNames.isEmpty() ? StateMode.NONE : StateMode.KEYED;
+        } else {
+            try {
+                stateMode = StateMode.valueOf(mode.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                        "External runtime state must be none, global or keyed, got '" + mode + "'.");
+            }
+        }
+        if (stateMode == StateMode.KEYED && keyNames.isEmpty()) {
+            throw new IllegalArgumentException("External runtime state=keyed needs stateKey=<field,...>.");
+        }
+        if (stateMode != StateMode.KEYED && !keyNames.isEmpty()) {
+            throw new IllegalArgumentException("External runtime stateKey is only valid with state=keyed.");
+        }
+        stateKeyFieldNames = keyNames;
+        keyGroups = stateMode == StateMode.KEYED ? parseInt(map.get("keygroups"), DEFAULT_KEY_GROUPS) : 1;
+        if (keyGroups <= 0) {
+            throw new IllegalArgumentException("External runtime keyGroups must be > 0.");
+        }
+        stateTimeoutMs = parseInt(map.get("statetimeoutms"), DEFAULT_STATE_TIMEOUT_MS);
+    }
+
+    public StateMode getStateMode() {
+        return stateMode;
+    }
+
+    public boolean isStateful() {
+        return stateMode != StateMode.NONE;
+    }
+
+    public List<String> getStateKeyFieldNames() {
+        return stateKeyFieldNames;
+    }
+
+    /** Key groups of a stateful function: the configured number when keyed, 1 when global. */
+    public int getKeyGroups() {
+        return keyGroups;
+    }
+
+    /** How long a checkpoint or the end of input waits for the external state before it gives up. */
+    public int getStateTimeoutMs() {
+        return stateTimeoutMs;
     }
 
     private static ParallelismSpec parseParallelismSpec(String value) {
