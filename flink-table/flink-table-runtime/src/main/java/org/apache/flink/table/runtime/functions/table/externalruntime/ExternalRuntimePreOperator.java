@@ -63,6 +63,13 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     private static final long ASYNC_WRITE_UNCONFIRMED_TIMEOUT_NANOS = 10_000L * 1_000_000L;
     private static final long ASYNC_WRITE_TIMEOUT_SWEEP_NANOS = 50_000_000L;
     private static final long ACK_RETRY_INTERVAL_NANOS = 100_000_000L;
+    /**
+     * A batch written to a connection that is still open is resent only after this long without an ACK. A busy runtime
+     * can hold a batch longer than ACK_RETRY_INTERVAL_NANOS in its queue; resending it then makes the runtime evaluate it
+     * twice, which lengthens the queue further (a stable half-throughput mode). Batches of a failed or replaced
+     * connection are resent at once.
+     */
+    private static final long ACK_SAFETY_TIMEOUT_NANOS = 10_000_000_000L;
     private static final long ACK_RETRY_SWEEP_SLEEP_NANOS = 10_000_000L;
     private static final int ACK_DRAIN_EVERY_ROWS = 64;
     /** Max time a partially filled batch (fixed mode) waits before it is flushed to the runtime. */
@@ -686,7 +693,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         final long nowNanos = System.nanoTime();
         for (PendingBatch pendingBatch : pendingBatches.values()) {
             pendingBatch.lastSendNanos = nowNanos;
-            enqueueAutoReplayBatch(pendingBatch.payload, pendingBatch.rowCount, true);
+            enqueueAutoReplayBatch(pendingBatch);
         }
     }
 
@@ -718,11 +725,17 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 final long now = System.nanoTime();
                 if (pendingBatches != null) {
                     for (PendingBatch pendingBatch : pendingBatches.values()) {
-                        if (now - pendingBatch.lastSendNanos < ACK_RETRY_INTERVAL_NANOS) {
+                        final long age = now - pendingBatch.lastSendNanos;
+                        if (age < ACK_RETRY_INTERVAL_NANOS) {
+                            continue;
+                        }
+                        if (age < ACK_SAFETY_TIMEOUT_NANOS && !sentConnectionGone(pendingBatch)) {
+                            // still queued for sending, or written to a connection that is still open:
+                            // the runtime has it, its ACK comes once the runtime's queue reaches it
                             continue;
                         }
                         pendingBatch.lastSendNanos = now;
-                        enqueueAutoReplayBatch(pendingBatch.payload, pendingBatch.rowCount, true);
+                        enqueueAutoReplayBatch(pendingBatch);
                     }
                 }
                 TimeUnit.NANOSECONDS.sleep(ACK_RETRY_SWEEP_SLEEP_NANOS);
@@ -739,6 +752,19 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             } catch (Throwable t) {
                 LOG.warn("ExternalRuntimePreOperator pending-batch resend sweep failed; continuing.", t);
             }
+        }
+    }
+
+    /** True if the batch was written to a connection that has failed or been replaced since. */
+    private boolean sentConnectionGone(PendingBatch pendingBatch) {
+        final Socket sentSocket = pendingBatch.sentSocket;
+        final int sentEndpoint = pendingBatch.sentEndpoint;
+        if (sentSocket == null || sentEndpoint < 0 || endpointStates == null || sentEndpoint >= endpointStates.size()) {
+            return false;
+        }
+        final EndpointState endpointState = endpointStates.get(sentEndpoint);
+        synchronized (endpointState) {
+            return endpointState.socket != sentSocket || sentSocket.isClosed();
         }
     }
 
@@ -1058,17 +1084,19 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             }
             try {
                 final byte[] payload = batch.encode(encoderCodec, out, view, payloadFieldIndicesArray);
+                PendingBatch pending = null;
                 if (pendingBatches != null) {
-                    pendingBatches.put(
-                            batch.firstRowId,
+                    pending =
                             new PendingBatch(
                                     batch.firstRowId,
                                     batch.firstRowId + batch.count - 1L,
                                     batch.count,
                                     payload,
-                                    System.nanoTime()));
+                                    System.nanoTime());
+                    pendingBatches.put(batch.firstRowId, pending);
                 }
-                final PendingSendBatch send = new PendingSendBatch(-1, payload, batch.count, batch.forceFlush);
+                final PendingSendBatch send =
+                        new PendingSendBatch(-1, payload, batch.count, batch.forceFlush, pending);
                 while (encodersRunning && sendWorkerRunning) {
                     if (sharedAutoSendQueue.offer(send, ASYNC_SEND_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                         pendingSendBatches.incrementAndGet();
@@ -1197,16 +1225,18 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         autoBatchFirstRowId = 0L;
         autoBatchFirstBufferedAtNanos = 0L;
         if (pendingBatches != null) {
-            pendingBatches.put(
-                    batchFirstRowId,
+            final PendingBatch pending =
                     new PendingBatch(
                             batchFirstRowId,
                             batchFirstRowId + rowsInBatch - 1L,
                             rowsInBatch,
                             payload,
-                            System.nanoTime()));
+                            System.nanoTime());
+            pendingBatches.put(batchFirstRowId, pending);
+            enqueueAutoSendBatch(pending, forceFlush);
+        } else {
+            enqueueAutoSendBatch(payload, rowsInBatch, forceFlush);
         }
-        enqueueAutoSendBatch(payload, rowsInBatch, forceFlush);
     }
 
     private void flushBatch(int endpointIndex, boolean forceFlush) throws IOException {
@@ -1285,12 +1315,22 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     private void enqueueAutoSendBatch(byte[] payload, int rowsInBatch, boolean forceFlush)
             throws IOException {
-        enqueueAutoBatch(sharedAutoSendQueue, payload, rowsInBatch, forceFlush, false);
+        enqueueAutoBatch(sharedAutoSendQueue, payload, rowsInBatch, forceFlush, false, null);
+    }
+
+    private void enqueueAutoSendBatch(PendingBatch pending, boolean forceFlush) throws IOException {
+        enqueueAutoBatch(sharedAutoSendQueue, pending.payload, pending.rowCount, forceFlush, false, pending);
     }
 
     private void enqueueAutoReplayBatch(byte[] payload, int rowsInBatch, boolean forceFlush)
             throws IOException {
-        enqueueAutoBatch(sharedAutoReplayQueue, payload, rowsInBatch, forceFlush, true);
+        enqueueAutoBatch(sharedAutoReplayQueue, payload, rowsInBatch, forceFlush, true, null);
+    }
+
+    private void enqueueAutoReplayBatch(PendingBatch pending) throws IOException {
+        pending.sentSocket = null;
+        pending.sentEndpoint = -1;
+        enqueueAutoBatch(sharedAutoReplayQueue, pending.payload, pending.rowCount, true, true, pending);
     }
 
     private void enqueueAutoBatch(
@@ -1298,13 +1338,14 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             byte[] payload,
             int rowsInBatch,
             boolean forceFlush,
-            boolean replay)
+            boolean replay,
+            @Nullable PendingBatch pending)
             throws IOException {
         if (!sendWorkerRunning || queue == null) {
             throw new IOException("ExternalRuntimePreOperator auto async sender is not running.");
         }
         drainAsyncSendFailures();
-        final PendingSendBatch batch = new PendingSendBatch(-1, payload, rowsInBatch, forceFlush);
+        final PendingSendBatch batch = new PendingSendBatch(-1, payload, rowsInBatch, forceFlush, pending);
         try {
             while (sendWorkerRunning) {
                 if (queue.offer(batch, ASYNC_SEND_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
@@ -1434,7 +1475,17 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                 } finally {
                     clearEndpointWriteStarted(endpointIndex);
                 }
+                if (batch.pending != null) {
+                    batch.pending.sentEndpoint = endpointIndex;
+                    batch.pending.sentSocket = sendSocket;
+                    batch.pending.lastSendNanos = System.nanoTime();
+                }
             } catch (IOException ioe) {
+                if (batch.pending != null) {
+                    // the failed connection gets closed; the resend sweep then sees it gone
+                    batch.pending.sentEndpoint = endpointIndex;
+                    batch.pending.sentSocket = sendSocket;
+                }
                 if (asyncSendFailures != null) {
                     while (!asyncSendFailures.offer(new SendFailure(batch, endpointIndex, ioe, sendSocket))) {
                         asyncSendFailures.poll();
@@ -2042,6 +2093,9 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         private final int rowCount;
         private final byte[] payload;
         private volatile long lastSendNanos;
+        /** The connection the batch was last written to (null: queued, not written yet). */
+        private volatile Socket sentSocket;
+        private volatile int sentEndpoint = -1;
 
         private PendingBatch(
                 long firstRowId,
@@ -2062,13 +2116,24 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         private final byte[] payload;
         private final int rowsInBatch;
         private final boolean forceFlush;
+        @Nullable private final PendingBatch pending;
 
         private PendingSendBatch(
                 int endpointIndex, byte[] payload, int rowsInBatch, boolean forceFlush) {
+            this(endpointIndex, payload, rowsInBatch, forceFlush, null);
+        }
+
+        private PendingSendBatch(
+                int endpointIndex,
+                byte[] payload,
+                int rowsInBatch,
+                boolean forceFlush,
+                @Nullable PendingBatch pending) {
             this.endpointIndex = endpointIndex;
             this.payload = payload;
             this.rowsInBatch = rowsInBatch;
             this.forceFlush = forceFlush;
+            this.pending = pending;
         }
     }
 
