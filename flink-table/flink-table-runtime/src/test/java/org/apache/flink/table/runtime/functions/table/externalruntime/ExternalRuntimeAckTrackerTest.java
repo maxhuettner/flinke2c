@@ -62,4 +62,23 @@ class ExternalRuntimeAckTrackerTest {
         assertThat(tracker.pollReadyAck(2L, true)).isEqualTo(1L);
         assertThat(tracker.pollReadyAck(3L, true)).isEqualTo(-1L);
     }
+
+    @Test
+    void testRangesMergeOutOfOrderAndOverlapping() {
+        final ExternalRuntimeAckTracker tracker = new ExternalRuntimeAckTracker(1, 1000, 16);
+
+        tracker.markReceivedRange(2048L, 4095L, 0L); // the second runtime's batch first
+        assertThat(tracker.pollReadyAck(1L, true)).isEqualTo(-1L);
+
+        tracker.markReceivedRange(0L, 1000L, 2L);
+        assertThat(tracker.pollReadyAck(3L, false)).isEqualTo(1000L);
+
+        tracker.markReceived(1001L, 4L);
+        tracker.markReceivedRange(1500L, 2100L, 5L); // overlaps the next interval
+        tracker.markReceivedRange(1002L, 1499L, 6L); // closes the gap
+        assertThat(tracker.pollReadyAck(7L, false)).isEqualTo(4095L);
+
+        tracker.markReceivedRange(0L, 4095L, 8L); // a replay: nothing new
+        assertThat(tracker.pollReadyAck(9L, true)).isEqualTo(-1L);
+    }
 }

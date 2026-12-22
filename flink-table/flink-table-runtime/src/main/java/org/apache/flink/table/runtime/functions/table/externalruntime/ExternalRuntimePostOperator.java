@@ -81,7 +81,12 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
     private transient int routingWidthHint;
     private transient long[] lastMatchedTargetRowIdByEndpoint;
     private transient boolean threadedReadEnabled;
-    private transient ArrayBlockingQueue<ResponseBlock> asyncResponseQueue;
+    private transient ArrayBlockingQueue<ResponseChunk> asyncResponseQueue;
+    // Dynamic routing: the responses of each runtime in arrival order (rowIds increasing); a row that
+    // breaks the order (a replay after a reconnect) goes to bufferedResults instead.
+    private transient ResponseFifo[] responseFifos;
+    private transient int fifoFrames;
+    private transient int lastMatchedFifo;
     private transient List<Thread> responseReaderThreads;
     private transient volatile boolean responseReadersRunning;
     private transient AtomicReference<IOException> asyncReadFailure;
@@ -104,6 +109,10 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
     // Stateful functions: see ExternalRuntimeStatefulPost
     private transient ExternalRuntimeStatefulPost statefulPost;
     private transient ListState<ExternalStateEntry> externalState;
+
+    /** A reader thread hands over up to this many frames (or bytes) at once. */
+    private static final int CHUNK_MAX_FRAMES = 1024;
+    private static final int CHUNK_MAX_BYTES = 256 * 1024;
 
     private static final int ACK_FRAME_LEN = 12;
     private static final int ACK_OP = -1;
@@ -202,10 +211,21 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
             externalState.update(entries);
         }
 
-        final List<BufferedResultState> bufferedSnapshot = new ArrayList<>(bufferedResults.size());
+        final List<BufferedResultState> bufferedSnapshot = new ArrayList<>(bufferedResults.size() + fifoFrames);
         for (ResponseBlock responseBlock : bufferedResults.values()) {
             bufferedSnapshot.add(
                     new BufferedResultState(responseBlock.rowId, responseBlock.payload));
+        }
+        if (responseFifos != null) {
+            for (ResponseFifo fifo : responseFifos) {
+                for (ResponseChunk chunk : fifo.chunks) {
+                    for (int i = chunk.next; i < chunk.count; i++) {
+                        if (chunk.rowIds[i] >= expectedRowId && !bufferedResults.containsKey(chunk.rowIds[i])) {
+                            bufferedSnapshot.add(new BufferedResultState(chunk.rowIds[i], chunk.copyFrame(i)));
+                        }
+                    }
+                }
+            }
         }
         bufferedResultsState.update(bufferedSnapshot);
         expectedRowIdState.update(java.util.Collections.singletonList(expectedRowId));
@@ -240,8 +260,17 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         this.configJson = buildConfigJson();
         this.asyncResponseQueue =
                 threadedReadEnabled
-                        ? new ArrayBlockingQueue<>(Math.max(1024, tcpConfig.getReorderMaxBuffer() * 2))
+                        ? new ArrayBlockingQueue<>(
+                                Math.max(64, tcpConfig.getReorderMaxBuffer() * 2 / CHUNK_MAX_FRAMES))
                         : null;
+        this.responseFifos = threadedReadEnabled ? new ResponseFifo[endpoints.size()] : null;
+        if (responseFifos != null) {
+            for (int i = 0; i < responseFifos.length; i++) {
+                responseFifos[i] = new ResponseFifo();
+            }
+        }
+        this.fifoFrames = 0;
+        this.lastMatchedFifo = 0;
         this.responseReaderThreads = threadedReadEnabled ? new ArrayList<>(endpoints.size()) : null;
         this.responseReadersRunning = threadedReadEnabled;
         this.asyncReadFailure = threadedReadEnabled ? new AtomicReference<>() : null;
@@ -370,9 +399,7 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         }
 
         final long targetRowId = expectedRowId;
-        final ResponseBlock buffered = bufferedResults.remove(targetRowId);
-        if (buffered != null) {
-            emitBufferedBlock(buffered, fallbackKind, timestamp);
+        if (emitIfAvailable(targetRowId, fallbackKind, timestamp)) {
             expectedRowId++;
             return;
         }
@@ -385,17 +412,15 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                 throw failure;
             }
 
-            final ResponseBlock block;
+            final ResponseChunk chunk;
             try {
-                block = asyncResponseQueue.poll(10L, TimeUnit.MILLISECONDS);
+                chunk = asyncResponseQueue.poll(10L, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while waiting for async response block.", e);
             }
-            if (block == null) {
-                final ResponseBlock pending = bufferedResults.remove(targetRowId);
-                if (pending != null) {
-                    emitBufferedBlock(pending, fallbackKind, timestamp);
+            if (chunk == null) {
+                if (emitIfAvailable(targetRowId, fallbackKind, timestamp)) {
                     expectedRowId++;
                     return;
                 }
@@ -411,15 +436,121 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                 }
                 continue;
             }
-            bufferOrAckResult(block);
+            acceptChunk(chunk);
+            // take what else is queued without blocking, fewer wake-ups of the reader threads
+            for (int i = 0; i < 64; i++) {
+                final ResponseChunk more = asyncResponseQueue.poll();
+                if (more == null) {
+                    break;
+                }
+                acceptChunk(more);
+            }
 
-            final ResponseBlock accepted = bufferedResults.remove(targetRowId);
-            if (accepted != null) {
-                emitBufferedBlock(accepted, fallbackKind, timestamp);
+            if (emitIfAvailable(targetRowId, fallbackKind, timestamp)) {
                 expectedRowId++;
                 return;
             }
             waitStartNanos = Math.max(waitStartNanos, System.nanoTime());
+        }
+    }
+
+    /**
+     * Emits the response of {@code targetRowId} if it has arrived: from bufferedResults (restored or
+     * out-of-order rows) or from the head of a runtime's FIFO. Each FIFO is in increasing rowId order,
+     * so its head is its smallest row; heads below the target are duplicates (a replayed batch that
+     * was answered twice) and are dropped.
+     */
+    private boolean emitIfAvailable(long targetRowId, RowKind fallbackKind, long timestamp)
+            throws IOException {
+        if (!bufferedResults.isEmpty()) {
+            final ResponseBlock buffered = bufferedResults.remove(targetRowId);
+            if (buffered != null) {
+                emitBufferedBlock(buffered, fallbackKind, timestamp);
+                return true;
+            }
+        }
+        if (fifoFrames == 0) {
+            return false;
+        }
+        final int n = responseFifos.length;
+        for (int k = 0; k < n; k++) {
+            int f = lastMatchedFifo + k;
+            if (f >= n) {
+                f -= n;
+            }
+            final ResponseFifo fifo = responseFifos[f];
+            ResponseChunk head = fifo.chunks.peekFirst();
+            while (head != null) {
+                final long headRowId = head.rowIds[head.next];
+                if (headRowId > targetRowId) {
+                    break;
+                }
+                final int frame = head.next;
+                if (++head.next == head.count) {
+                    fifo.chunks.pollFirst();
+                }
+                fifoFrames--;
+                if (headRowId == targetRowId) {
+                    lastMatchedFifo = f;
+                    if (!bufferedResults.isEmpty()) {
+                        bufferedResults.remove(targetRowId); // a replayed copy
+                    }
+                    emitFrame(head.data, head.offsets[frame], fallbackKind, timestamp);
+                    return true;
+                }
+                head = fifo.chunks.peekFirst();
+            }
+        }
+        return false;
+    }
+
+    /** Puts a reader thread's frames into its runtime's FIFO (or bufferedResults) and records them for the ACK. */
+    private void acceptChunk(ResponseChunk chunk) throws IOException {
+        final ResponseFifo fifo = responseFifos[chunk.endpointIndex];
+        boolean ordered = chunk.rowIds[0] > fifo.lastRowId;
+        for (int i = 1; ordered && i < chunk.count; i++) {
+            ordered = chunk.rowIds[i] > chunk.rowIds[i - 1];
+        }
+        if (ordered) {
+            fifo.chunks.addLast(chunk);
+            fifo.lastRowId = chunk.rowIds[chunk.count - 1];
+            fifoFrames += chunk.count;
+            // ACK the contiguous runs of the chunk (usually one run: a batch of consecutive rows)
+            int runStart = 0;
+            for (int i = 1; i <= chunk.count; i++) {
+                if (i == chunk.count || chunk.rowIds[i] != chunk.rowIds[i - 1] + 1) {
+                    recordReceivedRange(chunk.rowIds[runStart], chunk.rowIds[i - 1]);
+                    runStart = i;
+                }
+            }
+        } else {
+            for (int i = 0; i < chunk.count; i++) {
+                bufferOrAckResult(new ResponseBlock(chunk.rowIds[i], chunk.copyFrame(i), chunk.endpointIndex));
+            }
+        }
+        flushPendingAcks(false);
+        if (bufferedResults.size() + fifoFrames > tcpConfig.getReorderMaxBuffer() + CHUNK_MAX_FRAMES * responseFifos.length) {
+            throw new IOException(
+                    "ExternalRuntimePostOperator dynamic reorder buffer exceeded "
+                            + tcpConfig.getReorderMaxBuffer()
+                            + " entries; increase reorderMax or reduce retry lag.");
+        }
+    }
+
+    private void emitFrame(byte[] buffer, int offset, RowKind fallbackKind, long timestamp) throws IOException {
+        int pos = offset + 4 + 8; // __op, __rowId
+        if ((buffer[pos] & 1) != 0) {
+            throw new IOException("ExternalRuntimePostOperator received null count");
+        }
+        pos += 1;
+        final int count = readIntBE(buffer, pos);
+        pos += 4;
+        if (count < 0) {
+            throw new IOException("ExternalRuntimePostOperator received negative count: " + count);
+        }
+        final GenericRowData rowToEmit = reuseObjects ? reuseRow : null;
+        for (int i = 0; i < count; i++) {
+            pos = decodeAndEmitRow(buffer, pos, fallbackKind, rowToEmit, reuseStreamRecord, timestamp);
         }
     }
 
@@ -430,11 +561,11 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
 
         int drained = 0;
         while (drained < 1024) {
-            final ResponseBlock block = asyncResponseQueue.poll();
-            if (block == null) {
+            final ResponseChunk chunk = asyncResponseQueue.poll();
+            if (chunk == null) {
                 break;
             }
-            bufferOrAckResult(block);
+            acceptChunk(chunk);
             drained++;
         }
     }
@@ -455,6 +586,17 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     "ExternalRuntimePostOperator dynamic reorder buffer exceeded "
                             + tcpConfig.getReorderMaxBuffer()
                             + " entries; increase reorderMax or reduce retry lag.");
+        }
+    }
+
+    private void recordReceivedRange(long firstRowId, long lastRowId) throws IOException {
+        if (ackTracker == null || firstRowId < 0L) {
+            return;
+        }
+        try {
+            ackTracker.markReceivedRange(firstRowId, lastRowId, System.nanoTime());
+        } catch (IllegalStateException e) {
+            throw new IOException("ExternalRuntimePostOperator cumulative ACK tracking failed.", e);
         }
     }
 
@@ -559,7 +701,16 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         }
     }
 
+    private void offerChunk(ResponseChunk chunk) throws InterruptedException {
+        while (responseReadersRunning) {
+            if (asyncResponseQueue.offer(chunk, 10L, TimeUnit.MILLISECONDS)) {
+                return;
+            }
+        }
+    }
+
     private void runResponseReader(int endpointIndex) {
+        ResponseChunk chunk = null;
         while (responseReadersRunning) {
             try {
                 if (!isEndpointConnected(endpointIndex)) {
@@ -572,27 +723,46 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     TimeUnit.MILLISECONDS.sleep(2L);
                     continue;
                 }
-                final int batchLen = readIntBE(in);
-                if (batchLen <= 0 || batchLen > MAX_FRAME_BYTES) {
-                    throw new IOException(
-                            "ExternalRuntimePostOperator received invalid frame size: " + batchLen);
+                // Read every frame that is already here into one chunk: one queue hand-over per
+                // chunk instead of per row.
+                do {
+                    final int batchLen = readIntBE(in);
+                    if (batchLen <= 0 || batchLen > MAX_FRAME_BYTES) {
+                        throw new IOException(
+                                "ExternalRuntimePostOperator received invalid frame size: " + batchLen);
+                    }
+                    if (chunk == null) {
+                        chunk = new ResponseChunk(endpointIndex, Math.max(CHUNK_MAX_BYTES, batchLen));
+                    }
+                    final int offset = chunk.reserve(batchLen);
+                    readFully(in, chunk.data, offset, batchLen);
+                    if (statefulPost != null && batchLen >= 4 && chunk.data[offset] < 0) {
+                        final byte[] control = java.util.Arrays.copyOfRange(chunk.data, offset, offset + batchLen);
+                        chunk.unreserve(batchLen);
+                        statefulPost.onControlFrame(endpointIndex, control, this::writeControlFrame);
+                        continue;
+                    }
+                    if (batchLen < 12) {
+                        throw new IOException("ExternalRuntimePostOperator received truncated frame");
+                    }
+                    chunk.add(offset, batchLen, readLongBE(chunk.data, offset + 4));
+                } while (chunk.count < CHUNK_MAX_FRAMES && chunk.used < CHUNK_MAX_BYTES && in.available() >= 4);
+                if (chunk.count > 0) {
+                    offerChunk(chunk);
                 }
-                final byte[] payload = new byte[batchLen];
-                readFully(in, payload, 0, batchLen);
-                if (statefulPost != null && batchLen >= 4 && payload[0] < 0) {
-                    statefulPost.onControlFrame(endpointIndex, payload, this::writeControlFrame);
-                    continue;
-                }
-                final long blockRowId = parseBlockRowId(payload);
-                while (responseReadersRunning) {
-                    if (asyncResponseQueue.offer(
-                            new ResponseBlock(blockRowId, payload, endpointIndex),
-                            10L,
-                            TimeUnit.MILLISECONDS)) {
-                        break;
+                chunk = null;
+            } catch (IOException io) {
+                // frames read before the failure are complete: hand them over
+                if (chunk != null && chunk.count > 0) {
+                    try {
+                        offerChunk(chunk);
+                    } catch (InterruptedException ie) {
+                        if (!responseReadersRunning) {
+                            return;
+                        }
                     }
                 }
-            } catch (IOException io) {
+                chunk = null;
                 if (io instanceof SocketTimeoutException) {
                     continue;
                 }
@@ -1527,6 +1697,62 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         }
     }
 
+    /** Consecutive response frames of one runtime, as read by its reader thread. */
+    private static final class ResponseChunk {
+        private final int endpointIndex;
+        private byte[] data;
+        private int used;
+        private int[] offsets = new int[64];
+        private long[] rowIds = new long[64];
+        private int count;
+        private int completeEnd; // end of the last complete frame
+        private int next; // first frame not yet consumed (POST thread)
+
+        private ResponseChunk(int endpointIndex, int capacity) {
+            this.endpointIndex = endpointIndex;
+            this.data = new byte[capacity];
+        }
+
+        /** Room for a frame of len bytes; returns its offset. */
+        private int reserve(int len) {
+            if (used + len > data.length) {
+                data = java.util.Arrays.copyOf(data, Math.max(data.length * 2, used + len));
+            }
+            final int offset = used;
+            used += len;
+            return offset;
+        }
+
+        private void unreserve(int len) {
+            used -= len;
+        }
+
+        private void add(int offset, int len, long rowId) {
+            if (count == offsets.length) {
+                offsets = java.util.Arrays.copyOf(offsets, count * 2);
+                rowIds = java.util.Arrays.copyOf(rowIds, count * 2);
+            }
+            offsets[count] = offset;
+            rowIds[count] = rowId;
+            count++;
+            completeEnd = offset + len;
+        }
+
+        private int frameLength(int i) {
+            return (i + 1 < count ? offsets[i + 1] : completeEnd) - offsets[i];
+        }
+
+        private byte[] copyFrame(int i) {
+            return java.util.Arrays.copyOfRange(data, offsets[i], offsets[i] + frameLength(i));
+        }
+    }
+
+    /** The not yet emitted responses of one runtime, rowIds increasing. */
+    private static final class ResponseFifo {
+        private final ArrayDeque<ResponseChunk> chunks = new ArrayDeque<>();
+        private long lastRowId = Long.MIN_VALUE;
+    }
+
     /** The external function's state of one key group in POST's checkpoint. */
     public static final class ExternalStateEntry {
         public int subtask;
@@ -1737,6 +1963,8 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         routingWidthHint = 0;
         threadedReadEnabled = false;
         asyncResponseQueue = null;
+        responseFifos = null;
+        fifoFrames = 0;
         asyncReadFailure = null;
         ackQueues = null;
         ackWriterThreads = null;

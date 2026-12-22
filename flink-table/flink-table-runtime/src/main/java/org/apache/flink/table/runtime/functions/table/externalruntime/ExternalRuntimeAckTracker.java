@@ -60,6 +60,22 @@ final class ExternalRuntimeAckTracker {
         }
     }
 
+    /** Marks the rows firstRowId..lastRowId (inclusive) as received. */
+    synchronized void markReceivedRange(long firstRowId, long lastRowId, long nowNanos) {
+        if (lastRowId <= highestContiguousReceivedRowId) {
+            return;
+        }
+        final long previousHighest = highestContiguousReceivedRowId;
+        mergeInterval(Math.max(firstRowId, highestContiguousReceivedRowId + 1L), lastRowId);
+        promoteContiguousPrefix();
+
+        if (highestContiguousReceivedRowId > previousHighest
+                && previousHighest <= lastAckedRowId
+                && highestContiguousReceivedRowId > lastAckedRowId) {
+            firstUnackedContiguousAtNanos = nowNanos;
+        }
+    }
+
     synchronized long pollReadyAck(long nowNanos, boolean force) {
         if (highestContiguousReceivedRowId <= lastAckedRowId) {
             return NO_ACK_READY;
@@ -80,17 +96,21 @@ final class ExternalRuntimeAckTracker {
     }
 
     private void mergeRowId(long rowId) {
-        long intervalStart = rowId;
-        long intervalEnd = rowId;
+        mergeInterval(rowId, rowId);
+    }
 
-        final Map.Entry<Long, Long> floor = pendingIntervals.floorEntry(rowId);
+    private void mergeInterval(long firstRowId, long lastRowId) {
+        long intervalStart = firstRowId;
+        long intervalEnd = lastRowId;
+
+        final Map.Entry<Long, Long> floor = pendingIntervals.floorEntry(firstRowId);
         if (floor != null) {
             final long floorStart = floor.getKey();
             final long floorEnd = floor.getValue();
-            if (rowId <= floorEnd) {
+            if (lastRowId <= floorEnd) {
                 return;
             }
-            if (floorEnd + 1L == rowId) {
+            if (floorEnd + 1L >= firstRowId) {
                 intervalStart = floorStart;
                 intervalEnd = Math.max(intervalEnd, floorEnd);
                 pendingIntervals.remove(floorStart);
