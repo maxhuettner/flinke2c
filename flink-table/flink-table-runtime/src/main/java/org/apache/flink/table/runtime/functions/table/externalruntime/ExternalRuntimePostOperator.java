@@ -822,6 +822,9 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     }
                 }
                 chunk = null;
+                if (!responseReadersRunning) {
+                    return;
+                }
                 if (io instanceof SocketTimeoutException) {
                     continue;
                 }
@@ -2024,6 +2027,13 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
 
     private void stopResponseReaderThreads() {
         responseReadersRunning = false;
+        // An interrupt does not end a blocking socket read: end the input of every socket, so each reader
+        // returns at once instead of after its join timeout (1 s per runtime at the end of every job).
+        if (sockets != null) {
+            for (Socket sock : sockets) {
+                shutdownInputQuietly(sock);
+            }
+        }
         if (responseReaderThreads != null) {
             for (int i = 0; i < responseReaderThreads.size(); i++) {
                 final Thread reader = responseReaderThreads.get(i);
@@ -2135,6 +2145,17 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
 
         if (error != null) {
             throw error;
+        }
+    }
+
+    private static void shutdownInputQuietly(Socket sock) {
+        if (sock == null || sock.isClosed() || sock.isInputShutdown()) {
+            return;
+        }
+        try {
+            sock.shutdownInput();
+        } catch (IOException ignored) {
+            // closing anyway
         }
     }
 }

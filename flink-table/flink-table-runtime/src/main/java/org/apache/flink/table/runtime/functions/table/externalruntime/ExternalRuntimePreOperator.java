@@ -1775,6 +1775,20 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
 
     private void stopAckReaders() {
         ackReadersRunning = false;
+        // An interrupt does not end a blocking socket read: end the input of every socket, so each ack
+        // reader returns at once instead of after its join timeout (1 s per runtime at the end of every job).
+        if (endpointStates != null) {
+            for (EndpointState endpointState : endpointStates) {
+                final java.net.Socket sock = endpointState.socket;
+                if (sock != null && !sock.isClosed() && !sock.isInputShutdown()) {
+                    try {
+                        sock.shutdownInput();
+                    } catch (IOException ignored) {
+                        // closing anyway
+                    }
+                }
+            }
+        }
         if (ackReaderThreads != null) {
             for (Thread reader : ackReaderThreads) {
                 if (reader != null) {
