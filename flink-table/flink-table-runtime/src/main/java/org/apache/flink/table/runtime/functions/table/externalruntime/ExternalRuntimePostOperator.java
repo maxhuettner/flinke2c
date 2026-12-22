@@ -87,6 +87,8 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
     private transient ResponseFifo[] responseFifos;
     private transient int fifoFrames;
     private transient int lastMatchedFifo;
+    // the row POST emits for rows the reader threads decoded (points into a chunk)
+    private transient org.apache.flink.table.data.binary.BinaryRowData decodedRow;
     private transient List<Thread> responseReaderThreads;
     private transient volatile boolean responseReadersRunning;
     private transient AtomicReference<IOException> asyncReadFailure;
@@ -347,6 +349,8 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                 reuseObjects);
 
         initBinaryDecode();
+        this.decodedRow =
+                binaryDecode ? new org.apache.flink.table.data.binary.BinaryRowData(resultTargetTypes.length) : null;
         if (reuseObjects) {
             this.reuseRow = new GenericRowData(resultFieldTypes.size());
             this.reuseStreamRecord = new StreamRecord<>(null);
@@ -495,7 +499,11 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     if (!bufferedResults.isEmpty()) {
                         bufferedResults.remove(targetRowId); // a replayed copy
                     }
-                    emitFrame(head.data, head.offsets[frame], fallbackKind, timestamp);
+                    if (head.decoded) {
+                        emitDecodedFrame(head, frame, fallbackKind, timestamp);
+                    } else {
+                        emitFrame(head.data, head.offsets[frame], fallbackKind, timestamp);
+                    }
                     return true;
                 }
                 head = fifo.chunks.peekFirst();
@@ -534,6 +542,21 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                     "ExternalRuntimePostOperator dynamic reorder buffer exceeded "
                             + tcpConfig.getReorderMaxBuffer()
                             + " entries; increase reorderMax or reduce retry lag.");
+        }
+    }
+
+    private void emitDecodedFrame(ResponseChunk chunk, int frame, RowKind fallbackKind, long timestamp) {
+        final int first = chunk.frameFirstRow[frame];
+        final int end = frame + 1 < chunk.count ? chunk.frameFirstRow[frame + 1] : chunk.rowCount;
+        if (first == end) {
+            return;
+        }
+        final org.apache.flink.core.memory.MemorySegment segment = chunk.rowSegment();
+        for (int r = first; r < end; r++) {
+            decodedRow.pointTo(segment, chunk.rowOffsets[r], chunk.rowSizes[r]);
+            decodedRow.setRowKind(ExternalRuntimeBinaryCodec.opToRowKind(chunk.rowOps[r], fallbackKind));
+            reuseStreamRecord.replace(decodedRow, timestamp);
+            output.collect(reuseStreamRecord);
         }
     }
 
@@ -701,6 +724,33 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         }
     }
 
+    /** Decodes the rows of the chunk's last frame into binary rows stored in the chunk. */
+    private void decodeFrameIntoChunk(
+            ResponseChunk chunk,
+            int offset,
+            org.apache.flink.table.data.binary.BinaryRowData row,
+            org.apache.flink.table.data.writer.BinaryRowWriter writer)
+            throws IOException {
+        int pos = offset + 4 + 8; // __op, __rowId
+        if ((chunk.data[pos] & 1) != 0) {
+            throw new IOException("ExternalRuntimePostOperator received null count");
+        }
+        pos += 1;
+        final int count = readIntBE(chunk.data, pos);
+        pos += 4;
+        if (count < 0) {
+            throw new IOException("ExternalRuntimePostOperator received negative count: " + count);
+        }
+        chunk.beginDecodedFrame();
+        for (int i = 0; i < count; i++) {
+            final int op = readIntBE(chunk.data, pos);
+            pos += 4 + 8; // __op, __rowId
+            pos = ExternalRuntimeBinaryCodec.decodeFieldsIntoBinary(
+                    chunk.data, pos, resultWireTypes, resultTargetTypes, writer);
+            chunk.addDecodedRow(op, row);
+        }
+    }
+
     private void offerChunk(ResponseChunk chunk) throws InterruptedException {
         while (responseReadersRunning) {
             if (asyncResponseQueue.offer(chunk, 10L, TimeUnit.MILLISECONDS)) {
@@ -711,6 +761,12 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
 
     private void runResponseReader(int endpointIndex) {
         ResponseChunk chunk = null;
+        // Reader threads decode the responses into binary rows (one per runtime, in parallel); the POST
+        // thread only emits them.
+        final org.apache.flink.table.data.binary.BinaryRowData readerRow =
+                binaryDecode ? new org.apache.flink.table.data.binary.BinaryRowData(resultTargetTypes.length) : null;
+        final org.apache.flink.table.data.writer.BinaryRowWriter readerWriter =
+                binaryDecode ? new org.apache.flink.table.data.writer.BinaryRowWriter(readerRow) : null;
         while (responseReadersRunning) {
             try {
                 if (!isEndpointConnected(endpointIndex)) {
@@ -746,6 +802,9 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
                         throw new IOException("ExternalRuntimePostOperator received truncated frame");
                     }
                     chunk.add(offset, batchLen, readLongBE(chunk.data, offset + 4));
+                    if (readerWriter != null) {
+                        decodeFrameIntoChunk(chunk, offset, readerRow, readerWriter);
+                    }
                 } while (chunk.count < CHUNK_MAX_FRAMES && chunk.used < CHUNK_MAX_BYTES && in.available() >= 4);
                 if (chunk.count > 0) {
                     offerChunk(chunk);
@@ -1707,6 +1766,16 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
         private int count;
         private int completeEnd; // end of the last complete frame
         private int next; // first frame not yet consumed (POST thread)
+        // rows decoded by the reader thread (binaryDecode): frame i has rows frameFirstRow[i] ..
+        private boolean decoded;
+        private int[] frameFirstRow = new int[64];
+        private byte[] rowData;
+        private int rowUsed;
+        private int[] rowOffsets;
+        private int[] rowSizes;
+        private int[] rowOps;
+        private int rowCount;
+        private org.apache.flink.core.memory.MemorySegment rowSegment;
 
         private ResponseChunk(int endpointIndex, int capacity) {
             this.endpointIndex = endpointIndex;
@@ -1736,6 +1805,48 @@ public final class ExternalRuntimePostOperator extends ExternalRuntimeOperator {
             rowIds[count] = rowId;
             count++;
             completeEnd = offset + len;
+        }
+
+        /** Called after add() for the frame just added, before its rows. */
+        private void beginDecodedFrame() {
+            if (!decoded) {
+                decoded = true;
+                rowData = new byte[Math.max(64 * 1024, data.length)];
+                rowOffsets = new int[64];
+                rowSizes = new int[64];
+                rowOps = new int[64];
+            }
+            if (frameFirstRow.length < offsets.length) {
+                frameFirstRow = java.util.Arrays.copyOf(frameFirstRow, offsets.length);
+            }
+            frameFirstRow[count - 1] = rowCount;
+        }
+
+        private void addDecodedRow(int op, org.apache.flink.table.data.binary.BinaryRowData row) {
+            final int size = row.getSizeInBytes();
+            if (rowUsed + size > rowData.length) {
+                rowData = java.util.Arrays.copyOf(rowData, Math.max(rowData.length * 2, rowUsed + size));
+            }
+            if (rowCount == rowOffsets.length) {
+                rowOffsets = java.util.Arrays.copyOf(rowOffsets, rowCount * 2);
+                rowSizes = java.util.Arrays.copyOf(rowSizes, rowCount * 2);
+                rowOps = java.util.Arrays.copyOf(rowOps, rowCount * 2);
+            }
+            org.apache.flink.table.data.binary.BinarySegmentUtils.copyToBytes(
+                    row.getSegments(), row.getOffset(), rowData, rowUsed, size);
+            rowOffsets[rowCount] = rowUsed;
+            rowSizes[rowCount] = size;
+            rowOps[rowCount] = op;
+            rowCount++;
+            rowUsed += size;
+        }
+
+        /** The decoded rows as a memory segment (POST thread, after the reader handed the chunk over). */
+        private org.apache.flink.core.memory.MemorySegment rowSegment() {
+            if (rowSegment == null) {
+                rowSegment = org.apache.flink.core.memory.MemorySegmentFactory.wrap(rowData);
+            }
+            return rowSegment;
         }
 
         private int frameLength(int i) {

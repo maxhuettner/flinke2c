@@ -12,6 +12,10 @@ import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.streaming.api.operators.BoundedOneInput;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.core.memory.MemorySegment;
+import org.apache.flink.core.memory.MemorySegmentFactory;
+import org.apache.flink.table.data.binary.BinaryRowData;
+import org.apache.flink.table.data.binary.BinarySegmentUtils;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.LogicalType;
@@ -75,6 +79,16 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     private transient long nextRowId;
     private transient String configJson;
     private transient ByteArrayOutputStream autoBatchBuffer;
+    // Auto mode: the task thread only copies the binary rows into a RawBatch; encoder threads (one
+    // per runtime) encode the batches, register them for replay and queue them for sending.
+    private transient boolean offloadEncode;
+    private transient RawBatch rawBatch;
+    private transient RowDataSerializer inputSerializer;
+    private transient ArrayBlockingQueue<RawBatch> encodeQueue;
+    private transient List<Thread> encoderThreads;
+    private transient volatile boolean encodersRunning;
+    private transient AtomicInteger encodesInFlight;
+    private transient java.util.concurrent.atomic.AtomicReference<Throwable> encodeFailure;
     private transient int autoBatchCount;
     private transient long autoBatchFirstRowId;
     private transient long autoBatchFirstBufferedAtNanos;
@@ -174,6 +188,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     @Override
     public void snapshotState(StateSnapshotContext context) throws Exception {
         super.snapshotState(context);
+        awaitEncoders();
         drainAckedRowWatermarks();
 
         final List<PendingBatchState> pendingSnapshot =
@@ -186,6 +201,17 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
                                 pendingBatch.rowCount,
                                 pendingBatch.payload));
             }
+        }
+        if (offloadEncode && rawBatch != null && rawBatch.count > 0) {
+            pendingSnapshot.add(
+                    new PendingBatchState(
+                            rawBatch.firstRowId,
+                            rawBatch.count,
+                            rawBatch.encode(
+                                    codec,
+                                    new ByteArrayOutputStream(tcpConfig.getBufferSize()),
+                                    new BinaryRowData(inputRowType.getFieldCount()),
+                                    payloadFieldIndicesArray)));
         }
         if (sharedAutoSendQueue != null && autoBatchCount > 0 && autoBatchBuffer != null) {
             pendingSnapshot.add(
@@ -338,6 +364,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             startWriteTimeoutWatcher();
             startPendingBatchResender();
             resendPendingBatchesAfterRestore();
+            startEncoders();
         }
 
         LOG.info(
@@ -884,6 +911,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
     }
 
     private void appendRowToAutoBatch(RowData row, long nowNanos) throws IOException {
+        if (offloadEncode) {
+            appendRowToRawBatch(row, nowNanos);
+            return;
+        }
         if (autoBatchBuffer == null) {
             throw new IOException("ExternalRuntimePreOperator auto batch buffer not initialized");
         }
@@ -903,6 +934,221 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             nextAutoBatchFlushCheckAtNanos = nowNanos + AUTO_BATCH_FLUSH_CHECK_INTERVAL_NANOS;
         }
         nextRowId++;
+    }
+
+    private void appendRowToRawBatch(RowData row, long nowNanos) throws IOException {
+        final Throwable failure = encodeFailure.get();
+        if (failure != null) {
+            throw new IOException("ExternalRuntimePreOperator encoder failed", failure);
+        }
+        final BinaryRowData binary =
+                row instanceof BinaryRowData ? (BinaryRowData) row : inputSerializer.toBinaryRow(row);
+        if (rawBatch == null) {
+            rawBatch = new RawBatch(Math.max(64 * 1024, batchSize * 64), batchSize);
+        }
+        if (rawBatch.count == 0) {
+            rawBatch.firstRowId = nextRowId;
+            rawBatch.firstAtNanos = nowNanos;
+        }
+        rawBatch.add(binary);
+        if (rawBatch.count >= batchSize) {
+            submitRawBatch(false);
+        } else if (nowNanos >= nextAutoBatchFlushCheckAtNanos) {
+            if (nowNanos - rawBatch.firstAtNanos >= AUTO_BATCH_LINGER_NANOS) {
+                submitRawBatch(true);
+            }
+            nextAutoBatchFlushCheckAtNanos = nowNanos + AUTO_BATCH_FLUSH_CHECK_INTERVAL_NANOS;
+        }
+        nextRowId++;
+    }
+
+    private void submitRawBatch(boolean forceFlush) throws IOException {
+        if (rawBatch == null || rawBatch.count == 0) {
+            return;
+        }
+        final RawBatch batch = rawBatch;
+        batch.forceFlush = forceFlush;
+        rawBatch = null;
+        encodesInFlight.incrementAndGet();
+        try {
+            while (!encodeQueue.offer(batch, 10L, TimeUnit.MILLISECONDS)) {
+                final Throwable failure = encodeFailure.get();
+                if (failure != null || !encodersRunning) {
+                    encodesInFlight.decrementAndGet();
+                    throw new IOException("ExternalRuntimePreOperator encoder failed or stopped", failure);
+                }
+            }
+        } catch (InterruptedException e) {
+            encodesInFlight.decrementAndGet();
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while handing a batch to the encoders.", e);
+        }
+    }
+
+    /** Waits until every submitted batch is encoded, registered in pendingBatches and queued for sending. */
+    private void awaitEncoders() throws IOException {
+        if (!offloadEncode) {
+            return;
+        }
+        while (encodesInFlight.get() > 0) {
+            final Throwable failure = encodeFailure.get();
+            if (failure != null) {
+                throw new IOException("ExternalRuntimePreOperator encoder failed", failure);
+            }
+            try {
+                TimeUnit.MICROSECONDS.sleep(50L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting for the encoders.", e);
+            }
+        }
+    }
+
+    private void startEncoders() {
+        offloadEncode = statefulPre == null && sharedAutoSendQueue != null;
+        if (!offloadEncode) {
+            return;
+        }
+        inputSerializer = new RowDataSerializer(inputRowType);
+        final int encoders = Math.max(1, endpointStates.size());
+        encodeQueue = new ArrayBlockingQueue<>(2 * encoders);
+        encoderThreads = new ArrayList<>(encoders);
+        encodesInFlight = new AtomicInteger(0);
+        encodeFailure = new java.util.concurrent.atomic.AtomicReference<>();
+        encodersRunning = true;
+        for (int i = 0; i < encoders; i++) {
+            final ExternalRuntimeBinaryCodec encoderCodec = newPayloadCodec();
+            final Thread encoder = new Thread(() -> runEncoder(encoderCodec), "external-runtime-pre-encode-" + i);
+            encoder.setDaemon(true);
+            encoderThreads.add(encoder);
+            encoder.start();
+        }
+    }
+
+    private ExternalRuntimeBinaryCodec newPayloadCodec() {
+        return new ExternalRuntimeBinaryCodec(
+                true,
+                payloadWireTypes,
+                payloadWriteTypes.toArray(new LogicalType[0]),
+                payloadSourceRoots,
+                payloadSourcePrecision,
+                payloadSourceScale,
+                payloadTimestampPrecision,
+                null,
+                null,
+                null,
+                false);
+    }
+
+    private void runEncoder(ExternalRuntimeBinaryCodec encoderCodec) {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream(tcpConfig.getBufferSize());
+        final BinaryRowData view = new BinaryRowData(inputRowType.getFieldCount());
+        while (encodersRunning) {
+            final RawBatch batch;
+            try {
+                batch = encodeQueue.poll(50L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                if (!encodersRunning) {
+                    return;
+                }
+                continue;
+            }
+            if (batch == null) {
+                continue;
+            }
+            try {
+                final byte[] payload = batch.encode(encoderCodec, out, view, payloadFieldIndicesArray);
+                if (pendingBatches != null) {
+                    pendingBatches.put(
+                            batch.firstRowId,
+                            new PendingBatch(
+                                    batch.firstRowId,
+                                    batch.firstRowId + batch.count - 1L,
+                                    batch.count,
+                                    payload,
+                                    System.nanoTime()));
+                }
+                final PendingSendBatch send = new PendingSendBatch(-1, payload, batch.count, batch.forceFlush);
+                while (encodersRunning && sendWorkerRunning) {
+                    if (sharedAutoSendQueue.offer(send, ASYNC_SEND_ENQUEUE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        pendingSendBatches.incrementAndGet();
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                encodeFailure.compareAndSet(null, t);
+            } finally {
+                encodesInFlight.decrementAndGet();
+            }
+        }
+    }
+
+    private void stopEncoders() {
+        encodersRunning = false;
+        if (encoderThreads == null) {
+            return;
+        }
+        for (Thread encoder : encoderThreads) {
+            encoder.interrupt();
+        }
+        for (Thread encoder : encoderThreads) {
+            try {
+                encoder.join(1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        encoderThreads = null;
+    }
+
+    /** Copies of the binary input rows of one batch (task thread), encoded by an encoder thread. */
+    private static final class RawBatch {
+        private byte[] data;
+        private int used;
+        private int[] offsets;
+        private int[] sizes;
+        private int count;
+        private long firstRowId;
+        private long firstAtNanos;
+        private boolean forceFlush;
+
+        private RawBatch(int capacityBytes, int capacityRows) {
+            this.data = new byte[capacityBytes];
+            this.offsets = new int[Math.max(16, capacityRows)];
+            this.sizes = new int[Math.max(16, capacityRows)];
+        }
+
+        private void add(BinaryRowData row) {
+            final int size = row.getSizeInBytes();
+            if (used + size > data.length) {
+                data = java.util.Arrays.copyOf(data, Math.max(data.length * 2, used + size));
+            }
+            if (count == offsets.length) {
+                offsets = java.util.Arrays.copyOf(offsets, count * 2);
+                sizes = java.util.Arrays.copyOf(sizes, count * 2);
+            }
+            BinarySegmentUtils.copyToBytes(row.getSegments(), row.getOffset(), data, used, size);
+            offsets[count] = used;
+            sizes[count] = size;
+            count++;
+            used += size;
+        }
+
+        private byte[] encode(
+                ExternalRuntimeBinaryCodec codec,
+                ByteArrayOutputStream out,
+                BinaryRowData view,
+                int[] payloadFieldIndices)
+                throws IOException {
+            out.reset();
+            final MemorySegment segment = MemorySegmentFactory.wrap(data);
+            for (int i = 0; i < count; i++) {
+                view.pointTo(segment, offsets[i], sizes[i]);
+                codec.writeFramedRow(out, view, payloadFieldIndices, firstRowId + i);
+            }
+            return out.toByteArray();
+        }
     }
 
     private int selectActiveEndpointIndex(long rowId) throws IOException {
@@ -1469,6 +1715,10 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
         }
         if (sharedAutoSendQueue != null) {
             try {
+                if (offloadEncode) {
+                    submitRawBatch(true);
+                    awaitEncoders();
+                }
                 flushAutoBatch(true);
             } catch (IOException e) {
                 error = suppress(error, e);
@@ -1659,6 +1909,7 @@ public final class ExternalRuntimePreOperator extends ExternalRuntimeOperator
             LOG.debug("ExternalRuntimePreOperator best-effort flush failed during close.", e);
         }
         stopAckReaders();
+        stopEncoders();
         stopSendWorker();
 
         // Close sockets first to sever connections, preventing
