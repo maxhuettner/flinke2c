@@ -38,12 +38,98 @@ import java.util.stream.Collectors;
 public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPlacement {
     private static final Logger LOG = LoggerFactory.getLogger(TopDownBottomUpExecutionGraphPlacement.class);
 
+    /**
+     * A loaded topology; per node, the nodes reachable from it along the directed edges (any number of hops); and the nodes
+     * on a path from a source indicator to a sink indicator.
+     */
+    private static final class LoadedTopology {
+        final Graph<TopologyNode, DefaultEdge> graph;
+        final Map<TopologyNode, Set<TopologyNode>> reachable;
+        final Set<TopologyNode> onSourceToSinkPath;
+        /** Position of each node in a topological order of the data flow (Kahn, ties by id; nodes on cycles last, by id). */
+        final Map<TopologyNode, Integer> topoIndex;
+
+        LoadedTopology(Graph<TopologyNode, DefaultEdge> graph) {
+            this.graph = graph;
+            this.reachable = new HashMap<>();
+            for (TopologyNode node : graph.vertexSet()) {
+                Set<TopologyNode> seen = new HashSet<>();
+                Deque<TopologyNode> queue = new ArrayDeque<>();
+                queue.add(node);
+                while (!queue.isEmpty()) {
+                    TopologyNode current = queue.poll();
+                    if (!seen.add(current)) continue;
+                    for (DefaultEdge e : graph.outgoingEdgesOf(current)) {
+                        queue.add(graph.getEdgeTarget(e));
+                    }
+                }
+                reachable.put(node, seen);
+            }
+            // Every operator must be on a node that data from
+            // a source indicator can reach and that can send to a sink indicator (with one source indicator, as in all our
+            // topologies, these are exactly the nodes reachable from the sources). Without it, top-down could place an operator
+            // on a branch that the sources cannot reach, leaving no node for the operators that feed it.
+            this.onSourceToSinkPath = new HashSet<>();
+            for (TopologyNode node : graph.vertexSet()) {
+                boolean fromSource = graph.vertexSet().stream()
+                        .anyMatch(n -> n instanceof SourceNode && reachable.get(n).contains(node));
+                boolean toSink = reachable.get(node).stream().anyMatch(n -> n instanceof SinkNode);
+                if (fromSource && toSink) {
+                    onSourceToSinkPath.add(node);
+                }
+            }
+            this.topoIndex = new HashMap<>();
+            Map<TopologyNode, Integer> inDegree = new HashMap<>();
+            PriorityQueue<TopologyNode> ready = new PriorityQueue<>(Comparator.comparing(TopologyNode::getId));
+            for (TopologyNode node : graph.vertexSet()) {
+                inDegree.put(node, graph.inDegreeOf(node));
+                if (graph.inDegreeOf(node) == 0) ready.add(node);
+            }
+            while (!ready.isEmpty()) {
+                TopologyNode node = ready.poll();
+                topoIndex.put(node, topoIndex.size());
+                for (DefaultEdge e : graph.outgoingEdgesOf(node)) {
+                    TopologyNode next = graph.getEdgeTarget(e);
+                    if (inDegree.merge(next, -1, Integer::sum) == 0) ready.add(next);
+                }
+            }
+            graph.vertexSet().stream()
+                    .filter(n -> !topoIndex.containsKey(n))
+                    .sorted(Comparator.comparing(TopologyNode::getId))
+                    .forEach(n -> topoIndex.put(n, topoIndex.size()));
+        }
+    }
+
+    // A placement object is created per job; the topology and its reachability sets are computed once per topology file
+    // (path and modification time), not per query.
+    private static final Map<String, LoadedTopology> TOPOLOGY_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
     private final Graph<TopologyNode, DefaultEdge> processingTopology;
+    private final Map<TopologyNode, Set<TopologyNode>> reachable;
+    private final Set<TopologyNode> onSourceToSinkPath;
+    private final Map<TopologyNode, Integer> topoIndex;
     private final ClusterOptions.PlacementMethod placementMethod;
 
     public TopDownBottomUpExecutionGraphPlacement(ClusterOptions.PlacementMethod placementMethod, String graphMlPath) {
         this.placementMethod = placementMethod;
-        this.processingTopology = loadTopologyFromGraphML(graphMlPath);
+        LoadedTopology topology = TOPOLOGY_CACHE.computeIfAbsent(
+                topologyCacheKey(graphMlPath), ignored -> new LoadedTopology(loadTopologyFromGraphML(graphMlPath)));
+        this.processingTopology = topology.graph;
+        this.reachable = topology.reachable;
+        this.onSourceToSinkPath = topology.onSourceToSinkPath;
+        this.topoIndex = topology.topoIndex;
+    }
+
+    private static String topologyCacheKey(String graphMlPath) {
+        try {
+            Path filePath = Paths.get(graphMlPath);
+            if (Files.exists(filePath)) {
+                return graphMlPath + "@" + Files.getLastModifiedTime(filePath).toMillis();
+            }
+        } catch (IOException | InvalidPathException e) {
+            LOG.debug("Cannot read the modification time of '{}'", graphMlPath, e);
+        }
+        return graphMlPath;
     }
 
     private Graph<TopologyNode, DefaultEdge> loadTopologyFromGraphML(String path) {
@@ -107,7 +193,16 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
 
         switch (normalizedType) {
             case "source":
-                return new SourceNode(nodeId);
+                // Optional: the streams (source tables) that enter the topology at this indicator, comma-separated. An
+                // indicator without it takes every stream that no other indicator lists.
+                Set<String> streams = new HashSet<>();
+                String streamList = readAttribute(attributes, "streams");
+                if (streamList != null) {
+                    for (String stream : streamList.split(",")) {
+                        if (!stream.trim().isEmpty()) streams.add(stream.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+                return new SourceNode(nodeId, streams);
             case "sink":
                 return new SinkNode(nodeId);
             case "compute":
@@ -208,8 +303,9 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
 
     @Override
     public void assignPlacement(ExecutionGraph executionGraph) {
-        JobVertexID srcId = null;
-        JobVertexID sinkId = null;
+        // A query can have several sources (e.g. both inputs of a join) and several sinks: collect all of them.
+        List<JobVertexID> srcIds = new ArrayList<>();
+        List<JobVertexID> sinkIds = new ArrayList<>();
         Map<JobVertexID, Set<JobVertexID>> dependencies = new HashMap<>();
         Map<JobVertexID, Set<JobVertexID>> reverseDependencies = new HashMap<>();
 
@@ -218,9 +314,9 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
             JobVertexID id = jobVertex.getID();
 
             if (jobVertex.getInputs().isEmpty()) {
-                srcId = id;
+                srcIds.add(id);
             } else if (jobVertex.getProducedDataSets().isEmpty()) {
-                sinkId = id;
+                sinkIds.add(id);
             }
 
             dependencies.put(id, new HashSet<>());
@@ -233,20 +329,20 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
             }
         }
 
-        if (srcId == null || sinkId == null) {
+        if (srcIds.isEmpty() || sinkIds.isEmpty()) {
             throw new IllegalStateException("Could not detect source or sink in ExecutionGraph");
         }
 
+        // BFS from all sources at once, so that every operator (also those only reachable from a second source) is placed.
         List<JobVertexID> opOrder = new ArrayList<>();
         Set<JobVertexID> opVisited = new HashSet<>();
-        Deque<JobVertexID> opQueue = new ArrayDeque<>();
-        opQueue.add(srcId);
+        Deque<JobVertexID> opQueue = new ArrayDeque<>(srcIds);
 
         while (!opQueue.isEmpty()) {
             JobVertexID current = opQueue.poll();
             if (!opVisited.add(current)) continue;
 
-            if (current != srcId && current != sinkId) {
+            if (!srcIds.contains(current) && !sinkIds.contains(current)) {
                 opOrder.add(current);
             }
 
@@ -257,49 +353,70 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
             }
         }
 
-        TopologyNode topoSource = processingTopology
-                .vertexSet()
-                .stream()
-                .filter(SourceNode.class::isInstance)
-                .findFirst()
-                .orElseThrow(() -> new NoSuchElementException("No source indicator in topology"));
-        TopologyNode topoSink = processingTopology
-                .vertexSet()
-                .stream()
-                .filter(SinkNode.class::isInstance)
-                .findFirst()
-                .orElseThrow(() -> new NoSuchElementException("No sink indicator in topology"));
-
-        List<JobVertexID> finalOpOrder = new ArrayList<>();
-        finalOpOrder.add(srcId);
+        List<JobVertexID> finalOpOrder = new ArrayList<>(srcIds);
         finalOpOrder.addAll(opOrder);
-        finalOpOrder.add(sinkId);
+        finalOpOrder.addAll(sinkIds);
 
-        TopologyNode start = (placementMethod
-                == ClusterOptions.PlacementMethod.TOP_DOWN) ? topoSink : topoSource;
-        Deque<TopologyNode> topoQueue = new ArrayDeque<>();
-        Set<TopologyNode> topoVisited = new HashSet<>();
+        // Each source is pinned to the compute node its stream enters at, as NES pins its sources to their workers: the
+        // generator sends to that node, so the raw stream does not travel to a source placed far away over one connection.
+        // A source goes to the indicator whose "streams" attribute names its table (vertex "Source: <table>[<n>]"), else to
+        // the indicator without "streams"; with several such indicators or none, it is placed like every other operator.
+        List<SourceNode> indicators = processingTopology.vertexSet().stream()
+                .filter(SourceNode.class::isInstance)
+                .map(n -> (SourceNode) n)
+                .sorted(Comparator.comparing(TopologyNode::getId))
+                .collect(Collectors.toList());
+        List<SourceNode> catchAll = indicators.stream().filter(i -> i.streams.isEmpty()).collect(Collectors.toList());
+        Map<JobVertexID, ComputeNode> pinned = new LinkedHashMap<>();
+        for (JobVertexID srcId : srcIds) {
+            String name = executionGraph.getJobVertex(srcId).getName().toLowerCase(Locale.ROOT);
+            SourceNode indicator = indicators.stream()
+                    .filter(i -> i.streams.stream()
+                            .anyMatch(stream -> name.matches(".*\\b" + java.util.regex.Pattern.quote(stream) + "\\b.*")))
+                    .findFirst()
+                    .orElse(catchAll.size() == 1 ? catchAll.get(0) : null);
+            if (indicator == null) continue;
+            ComputeNode node = processingTopology.outgoingEdgesOf(indicator).stream()
+                    .map(processingTopology::getEdgeTarget)
+                    .filter(ComputeNode.class::isInstance)
+                    .map(n -> (ComputeNode) n)
+                    .min(Comparator.comparing(TopologyNode::getId))
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Source indicator " + indicator.getId() + " has no compute node to attach to"));
+            pinned.put(srcId, node);
+        }
+        finalOpOrder.removeAll(pinned.keySet());
+
+        // Topology BFS from all sink indicators (TOP_DOWN, against the data flow) or all source indicators (BOTTOM_UP, along
+        // it), level by level. Within a level, top-down takes the most downstream node first and bottom-up the most upstream
+        // one (topological order of the data flow, ties by id): e.g. of two cloud nodes N1 -> N2 that both feed the sink,
+        // top-down fills N2 first, so that N1 can still send to it.
+        boolean topDown = placementMethod == ClusterOptions.PlacementMethod.TOP_DOWN;
+        Class<? extends TopologyNode> startType = topDown ? SinkNode.class : SourceNode.class;
+        Comparator<TopologyNode> withinLevel = Comparator.comparing(topoIndex::get);
+        if (topDown) withinLevel = withinLevel.reversed();
+        List<TopologyNode> level = processingTopology.vertexSet().stream()
+                .filter(startType::isInstance)
+                .sorted(withinLevel)
+                .collect(Collectors.toList());
+        if (level.isEmpty()) {
+            throw new NoSuchElementException("No " + (topDown ? "sink" : "source") + " indicator in topology");
+        }
+        Set<TopologyNode> topoVisited = new HashSet<>(level);
         List<ComputeNode> bfsNodes = new ArrayList<>();
-        topoQueue.add(start);
-
-        while (!topoQueue.isEmpty()) {
-            TopologyNode node = topoQueue.poll();
-            if (!topoVisited.add(node)) continue;
-            if (node instanceof ComputeNode) {
-                bfsNodes.add((ComputeNode) node);
-            }
-
-            if (placementMethod == ClusterOptions.PlacementMethod.TOP_DOWN) {
-                for (DefaultEdge e : processingTopology.incomingEdgesOf(node)) {
-                    TopologyNode nb = processingTopology.getEdgeSource(e);
-                    if (!topoVisited.contains(nb)) topoQueue.add(nb);
-                }
-            } else {
-                for (DefaultEdge e : processingTopology.outgoingEdgesOf(node)) {
-                    TopologyNode nb = processingTopology.getEdgeTarget(e);
-                    if (!topoVisited.contains(nb)) topoQueue.add(nb);
+        while (!level.isEmpty()) {
+            Set<TopologyNode> next = new HashSet<>();
+            for (TopologyNode node : level) {
+                if (node instanceof ComputeNode) bfsNodes.add((ComputeNode) node);
+                Set<DefaultEdge> edges = topDown
+                        ? processingTopology.incomingEdgesOf(node)
+                        : processingTopology.outgoingEdgesOf(node);
+                for (DefaultEdge e : edges) {
+                    TopologyNode nb = topDown ? processingTopology.getEdgeSource(e) : processingTopology.getEdgeTarget(e);
+                    if (topoVisited.add(nb)) next.add(nb);
                 }
             }
+            level = next.stream().sorted(withinLevel).collect(Collectors.toList());
         }
 
         if (placementMethod == ClusterOptions.PlacementMethod.TOP_DOWN) {
@@ -311,7 +428,33 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
                 .map(n -> (ComputeNode) n)
                 .collect(Collectors.toMap(n -> n, n -> n.numSlots));
 
+        // reachable (computed once per topology): data can flow from a node to every node in its set.
         LOG.debug("Placement method: {}", placementMethod);
+        // Topology-respecting greedy: each operator goes to the first node in BFS order that has a free slot, that lies on a
+        // path from a source to a sink indicator, that the nodes of the pinned sources below it can reach, that its already
+        // placed inputs can send to, and that can send to its already placed consumers.
+        Map<JobVertexID, ComputeNode> placed = new HashMap<>();
+        for (Map.Entry<JobVertexID, ComputeNode> pin : pinned.entrySet()) {
+            ComputeNode node = pin.getValue();
+            if (slots.get(node) <= 0) {
+                throw new RuntimeException("No free slot on " + node.getId() + " for the pinned source " + pin.getKey());
+            }
+            placed.put(pin.getKey(), node);
+            slots.put(node, slots.get(node) - 1);
+            executionGraph.getJobVertex(pin.getKey()).getResourceProfile().setTaskManagerAddress(node.getId());
+        }
+        // A(o): the nodes of the pinned sources below each operator; the operator's node must be reachable from all of them.
+        Map<JobVertexID, Set<ComputeNode>> sourceNodesBelow = new HashMap<>();
+        for (Map.Entry<JobVertexID, ComputeNode> pin : pinned.entrySet()) {
+            Deque<JobVertexID> pending = new ArrayDeque<>(List.of(pin.getKey()));
+            while (!pending.isEmpty()) {
+                for (JobVertexID consumer : reverseDependencies.get(pending.poll())) {
+                    if (sourceNodesBelow.computeIfAbsent(consumer, k -> new HashSet<>()).add(pin.getValue())) {
+                        pending.add(consumer);
+                    }
+                }
+            }
+        }
         int idx = 0;
         for (JobVertexID vertexId : finalOpOrder) {
             while (idx < bfsNodes.size() && slots.get(bfsNodes.get(idx)) <= 0) {
@@ -320,13 +463,38 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
             if (idx >= bfsNodes.size()) {
                 throw new RuntimeException("Not enough free slots for placement");
             }
-            ComputeNode target = bfsNodes.get(idx);
+            ComputeNode target = null;
+            for (int i = idx; i < bfsNodes.size() && target == null; i++) {
+                ComputeNode candidate = bfsNodes.get(i);
+                if (slots.get(candidate) <= 0 || !onSourceToSinkPath.contains(candidate)) continue;
+                boolean fits = sourceNodesBelow.getOrDefault(vertexId, Collections.emptySet()).stream()
+                                .allMatch(sourceNode -> reachable.get(sourceNode).contains(candidate))
+                        && dependencies.get(vertexId).stream()
+                                .filter(placed::containsKey)
+                                .allMatch(input -> reachable.get(placed.get(input)).contains(candidate))
+                        && reverseDependencies.get(vertexId).stream()
+                                .filter(placed::containsKey)
+                                .allMatch(consumer -> reachable.get(candidate).contains(placed.get(consumer)));
+                if (fits) target = candidate;
+            }
+            if (target == null) {
+                throw new RuntimeException(
+                        "No node with a free slot can receive the inputs of and send to the consumers of operator " + vertexId);
+            }
+            placed.put(vertexId, target);
             slots.put(target, slots.get(target) - 1);
             executionGraph.getJobVertex(vertexId)
                     .getResourceProfile()
                     .setTaskManagerAddress(target.getId());
             LOG.debug("Assigned operator {} to compute node {}", vertexId, target.getId());
         }
+        LOG.info(
+                "{} placement: {}",
+                placementMethod,
+                placed.entrySet().stream()
+                        .map(e -> executionGraph.getJobVertex(e.getKey()).getName() + " -> " + e.getValue().getId()
+                                + (pinned.containsKey(e.getKey()) ? " (pinned)" : ""))
+                        .collect(Collectors.joining("; ")));
     }
 
     private abstract static class TopologyNode {
@@ -342,8 +510,11 @@ public class TopDownBottomUpExecutionGraphPlacement implements ExecutionGraphPla
     }
 
     private static class SourceNode extends TopologyNode {
-        public SourceNode(String id) {
+        final Set<String> streams;
+
+        public SourceNode(String id, Set<String> streams) {
             super(id);
+            this.streams = streams;
         }
     }
 
