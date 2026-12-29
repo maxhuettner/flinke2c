@@ -35,6 +35,7 @@ import org.apache.flink.runtime.executiongraph.MarkPartitionFinishedStrategy;
 import org.apache.flink.runtime.executiongraph.VertexAttemptNumberStore;
 import org.apache.flink.runtime.io.network.partition.JobMasterPartitionTracker;
 import org.apache.flink.runtime.jobgraph.JobGraph;
+import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
 import org.apache.flink.runtime.jobmaster.ExecutionDeploymentTracker;
 import org.apache.flink.runtime.jobmaster.ExecutionDeploymentTrackerDeploymentListenerAdapter;
@@ -42,6 +43,8 @@ import org.apache.flink.runtime.metrics.groups.JobManagerJobMetricGroup;
 import org.apache.flink.runtime.scheduler.adaptivebatch.ExecutionPlanSchedulingContext;
 import org.apache.flink.runtime.scheduler.adapter.CapsysExecutionGraphPlacement;
 import org.apache.flink.runtime.scheduler.adapter.DefaultExecutionGraphPlacement;
+import org.apache.flink.runtime.scheduler.adapter.PrecomputedExecutionGraphPlacement;
+import org.apache.flink.runtime.scheduler.adapter.StreamGraphPlacement;
 import org.apache.flink.runtime.scheduler.adapter.TopDownBottomUpExecutionGraphPlacement;
 import org.apache.flink.runtime.scheduler.adapter.TopologyExecutionGraphPlacement;
 import org.apache.flink.runtime.scheduler.strategy.ExecutionGraphPlacement;
@@ -52,6 +55,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -165,9 +169,14 @@ public class DefaultExecutionGraphFactory implements ExecutionGraphFactory {
         String schedulerCfgPath = configuration.get(ClusterOptions.CAPSYS_SCHEDULER_CFG_PATH);
 
         ExecutionGraphPlacement executionGraphPlacement = null;
-        switch (placementMethod) {
+        Map<JobVertexID, String> placedBeforeChaining = StreamGraphPlacement.vertexPlacement(jobGraph.getJobID());
+        if (placedBeforeChaining != null) {
+            // cluster.placement.chain-colocated: the operators were placed on the StreamGraph (StreamGraphPlacement)
+            executionGraphPlacement = new PrecomputedExecutionGraphPlacement(placedBeforeChaining);
+        } else switch (placementMethod) {
             case TOP_DOWN:
             case BOTTOM_UP:
+            case HYBRID:
                 executionGraphPlacement = new TopDownBottomUpExecutionGraphPlacement(placementMethod, graphMlPath);
                 break;
             case TOPOLOGY:

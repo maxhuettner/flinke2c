@@ -43,6 +43,7 @@ import org.apache.flink.runtime.rpc.FatalErrorHandler;
 import org.apache.flink.runtime.scheduler.adaptivebatch.NonAdaptiveExecutionPlanSchedulingContext;
 import org.apache.flink.runtime.shuffle.ShuffleMaster;
 import org.apache.flink.streaming.api.graph.ExecutionPlan;
+import org.apache.flink.runtime.scheduler.adapter.StreamGraphPlacement;
 import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.apache.flink.util.FlinkException;
 import org.apache.flink.util.concurrent.ScheduledExecutorServiceAdapter;
@@ -89,6 +90,8 @@ public class DefaultSchedulerFactory implements SchedulerNGFactory {
         if (executionPlan instanceof JobGraph) {
             jobGraph = (JobGraph) executionPlan;
         } else if (executionPlan instanceof StreamGraph) {
+            // cluster.placement.chain-colocated: place the operators before chaining, chain only those on one node
+            StreamGraphPlacement.placeBeforeChaining((StreamGraph) executionPlan, jobMasterConfiguration);
             jobGraph = ((StreamGraph) executionPlan).getJobGraph(userCodeLoader);
         } else {
             throw new FlinkException(

@@ -34,6 +34,7 @@ import org.apache.flink.configuration.IllegalConfigurationException;
 import org.apache.flink.configuration.PipelineOptions;
 import org.apache.flink.core.memory.ManagedMemoryUseCase;
 import org.apache.flink.runtime.OperatorIDPair;
+import org.apache.flink.runtime.scheduler.adapter.StreamGraphPlacement;
 import org.apache.flink.runtime.io.network.partition.ResultPartitionType;
 import org.apache.flink.runtime.jobgraph.DistributionPattern;
 import org.apache.flink.runtime.jobgraph.InputOutputFormatVertex;
@@ -1103,6 +1104,8 @@ public class StreamingJobGraphGenerator {
         if (streamNode.getConsumeClusterDatasetId() != null) {
             jobVertex.addIntermediateDataSetIdToConsume(streamNode.getConsumeClusterDatasetId());
         }
+        StreamGraphPlacement.recordJobVertex(
+                jobVertexBuildContext.getStreamGraph(), streamNodeId, jobVertexId);
 
         final List<CompletableFuture<SerializedValue<OperatorCoordinator.Provider>>>
                 serializationFutures = new ArrayList<>();
@@ -1737,6 +1740,8 @@ public class StreamingJobGraphGenerator {
         StreamNode downStreamVertex = streamGraph.getTargetVertex(edge);
 
         if (!(streamGraph.isChainingEnabled()
+                && StreamGraphPlacement.mayChain(
+                        streamGraph, upStreamVertex.getId(), downStreamVertex.getId())
                 && upStreamVertex.isSameSlotSharingGroup(downStreamVertex)
                 && areOperatorsChainable(
                         upStreamVertex,

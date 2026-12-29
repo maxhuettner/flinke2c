@@ -140,12 +140,25 @@ public class ClusterOptions {
                     .defaultValue(PlacementMethod.DEFAULT)
                     .withDescription(
                             String.format(
-                                    "Defines which placement method should be used  (%s, %s, %s, %s or %s)",
+                                    "Defines which placement method should be used  (%s, %s, %s, %s, %s or %s)",
                                     PlacementMethod.DEFAULT.name(),
                                     PlacementMethod.TOP_DOWN.name(),
                                     PlacementMethod.BOTTOM_UP.name(),
+                                    PlacementMethod.HYBRID.name(),
                                     PlacementMethod.TOPOLOGY.name(),
                                     PlacementMethod.CAPSYS.name()));
+
+    @Documentation.Section(Documentation.Sections.PLACEMENT_METHOD)
+    public static final ConfigOption<Boolean> PLACEMENT_CHAIN_COLOCATED =
+            ConfigOptions.key("cluster.placement.chain-colocated")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "With TOP_DOWN, BOTTOM_UP, HYBRID or CAPSYS: place every operator of the job on its own"
+                                    + " (on the StreamGraph, before chaining), then chain the operators that are on"
+                                    + " the same node (where Flink can chain them) and never operators on different"
+                                    + " nodes. Enables operator chaining for the job, whatever"
+                                    + " pipeline.operator-chaining.enabled says.");
 
     @Documentation.Section(Documentation.Sections.PLACEMENT_METHOD)
     public static final ConfigOption<String> CAPSYS_SCHEDULER_CFG_PATH =
@@ -267,6 +280,8 @@ public class ClusterOptions {
         DEFAULT,
         TOP_DOWN,
         BOTTOM_UP,
+        /** TOP_DOWN with predicate/projection push-down: the data-reducing prefix of each source branch bottom-up. */
+        HYBRID,
         TOPOLOGY,
         CAPSYS
     }
